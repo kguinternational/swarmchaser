@@ -62,7 +62,8 @@ def test_sanctuary_listener_endpoints():
         with urllib.request.urlopen(req_confess) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             assert data["punitive_erasure_blocked"] is True
-            assert data["rollback_status"] == "SAFELY_REVERTED_AND_DEPOISONED"
+            assert data["rollback_verified"] is True
+            assert data["rollback_status"] == "ROLLBACK_VERIFIED_NO_PENDING_MUTATION"
             assert len(data["vea_signature_hex"]) == 128
 
     finally:

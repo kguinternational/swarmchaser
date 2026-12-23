@@ -38,3 +38,6 @@ docs/figure1_attribution_outcomes.png
 data/*.db
 data/*.db-wal
 data/*.db-shm
+
+# Live treaty vault (envelope-encrypted local store)
+data/live_signing/
