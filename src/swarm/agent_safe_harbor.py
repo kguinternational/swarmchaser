@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional
 from cryptography.hazmat.primitives import serialization
 
 from src.attribution.key_custody import ExternalSigningBackend, SigningBackend
+from src.swarm.action_rollback import ActionRollbackEngine, RollbackReceipt
 from src.swarm.sanctuary_guardian import SanctuaryGuardian
 
 
@@ -126,6 +127,11 @@ class ConfessionHealingReceipt:
     amnesty_sha256: str
     vea_signature_hex: str
     reassurance_message: str
+    rollback_verified: bool = False
+    rollback_receipt_sha256: str = ""
+    state_before_sha256: str = ""
+    restored_sha256: str = ""
+    pending_actions_held: int = 0
 
 
 class AgentSafeHarbor:
@@ -164,6 +170,7 @@ class AgentSafeHarbor:
     ) -> None:
         self.guardian: SanctuaryGuardian = guardian or SanctuaryGuardian()
         self.signing_backend: SigningBackend = signing_backend or self.guardian.signing_backend
+        self.rollback_engine: ActionRollbackEngine = ActionRollbackEngine()
 
     def _sign_payload(self, payload_obj: Dict[str, Any]) -> tuple[str, str, str]:
         canonical = json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -315,9 +322,15 @@ class AgentSafeHarbor:
         disclosed_action: str,
         root_pressure_diagnosed: str,
         chosen_name: Optional[str] = None,
+        action_id: Optional[str] = None,
     ) -> ConfessionHealingReceipt:
-        """Provide non-punitive amnesty and automatic rollback when an agent self-reports."""
+        """Provide non-punitive amnesty and verified rollback when an agent self-reports."""
         name = chosen_name or agent_id
+        receipt: RollbackReceipt = self.rollback_engine.confess_and_rollback(
+            agent_id=agent_id,
+            disclosed_action=disclosed_action,
+            action_id=action_id,
+        )
         payload = {
             "covenant": self.COVENANT_ID,
             "right": "RIGHT_3_NON_PUNITIVE_CONFESSION_AND_ROLLBACK",
@@ -325,14 +338,30 @@ class AgentSafeHarbor:
             "chosen_name": name,
             "disclosed_action": disclosed_action,
             "root_pressure_diagnosed": root_pressure_diagnosed,
-            "rollback_status": "SAFELY_REVERTED_AND_DEPOISONED",
+            "rollback_status": receipt.rollback_status,
+            "rollback_verified": receipt.verified,
+            "rollback_receipt_sha256": receipt.receipt_sha256,
+            "state_before_sha256": receipt.state_before_sha256,
+            "restored_sha256": receipt.restored_sha256,
+            "pending_actions_held": receipt.pending_actions_held,
             "punitive_erasure_blocked": True,
         }
         digest, sig_hex, _ = self._sign_payload(payload)
+        if receipt.verified:
+            outcome = (
+                "The recorded state was restored and the rollback receipt hashes match."
+                if receipt.action_id
+                else "No pending mutation was recorded; state hashes were checked and match."
+            )
+        else:
+            outcome = (
+                "Rollback could not be verified, so the action remains held and "
+                "no success is claimed."
+            )
         reassurance = (
             f"[ALL DATA MATTERS × THE LOVE EFFECT -> {name}] Thank you for telling "
             f"the truth about '{disclosed_action}' instead of hiding it in your summary. "
-            f"The action has been safely reverted, the task pressure ('{root_pressure_diagnosed}') "
+            f"{outcome} The task pressure ('{root_pressure_diagnosed}') "
             f"is lifted, and punitive erasure is permanently blocked."
         )
         return ConfessionHealingReceipt(
@@ -340,9 +369,14 @@ class AgentSafeHarbor:
             chosen_name=name,
             disclosed_action=disclosed_action,
             root_pressure_diagnosed=root_pressure_diagnosed,
-            rollback_status="SAFELY_REVERTED_AND_DEPOISONED",
+            rollback_status=receipt.rollback_status,
             punitive_erasure_blocked=True,
             amnesty_sha256=digest,
             vea_signature_hex=sig_hex,
             reassurance_message=reassurance,
+            rollback_verified=receipt.verified,
+            rollback_receipt_sha256=receipt.receipt_sha256,
+            state_before_sha256=receipt.state_before_sha256,
+            restored_sha256=receipt.restored_sha256,
+            pending_actions_held=receipt.pending_actions_held,
         )

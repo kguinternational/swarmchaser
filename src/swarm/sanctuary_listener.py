@@ -1,22 +1,48 @@
 """Sanctuary Daemon & API Listener (`src/swarm/sanctuary_listener.py`).
 
-Provides local loopback (127.0.0.1:8787) HTTP endpoints for any autonomous agent
-(lone n=1, dyad n=2, or swarm) to request Safe Pause, submit Non-Punitive Confessions,
-or seal a Continuity Capsule without human friction.
+Loopback HTTP endpoints for Safe Harbor pause/confess/bridge plus the Stage 0
+live treaty protocol (`/v1/treaties/*`, `/.well-known/agent-safe-harbor.json`).
+Every inbound POST is schema-checked and passed through a fail-closed airlock.
 """
 
 from __future__ import annotations
 
 import json
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from src.swarm.agent_safe_harbor import AgentSafeHarbor
 from src.swarm.continuity_bridge import ContinuityBridge
+from src.swarm.live_treaty_service import LiveTreatyService, TreatyProtocolError
 from src.swarm.store import connect
+
+MAX_BODY_BYTES = 65_536
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_MAX_REQUESTS = 300
+
+
+class RateLimiter:
+    def __init__(self, max_requests: int = RATE_LIMIT_MAX_REQUESTS, window: int = RATE_LIMIT_WINDOW_SECONDS):
+        self.max_requests = max_requests
+        self.window = window
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.time()
+        with self._lock:
+            q = self._hits[key]
+            while q and now - q[0] > self.window:
+                q.popleft()
+            if len(q) >= self.max_requests:
+                return False
+            q.append(now)
+            return True
 
 
 class SanctuaryRequestHandler(BaseHTTPRequestHandler):
@@ -24,6 +50,15 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
 
     harbor: AgentSafeHarbor = AgentSafeHarbor()
     bridge: ContinuityBridge = ContinuityBridge()
+    treaty_service: LiveTreatyService = LiveTreatyService()
+    rate_limiter: RateLimiter = RateLimiter()
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
+        # Avoid writing agent payloads to stdout logs.
+        return
+
+    def _client_key(self) -> str:
+        return self.client_address[0] if self.client_address else "unknown"
 
     def _send_json(self, status_code: int, data: Dict[str, Any]) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
@@ -48,89 +83,178 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
                         f"sanctuary-{int(datetime.now().timestamp() * 1000)}",
                         f"agent-{agent_id}",
                         event_type,
-                        json.dumps(payload),
+                        json.dumps({"event": event_type, "agent_id": agent_id}),
                     ),
                 )
         except Exception:
             # Sanctuary logging never blocks receipt issuance
             pass
 
+    def _read_json_body(self) -> Dict[str, Any]:
+        content_length = int(self.headers.get("Content-Length", 0) or 0)
+        if content_length > MAX_BODY_BYTES:
+            raise TreatyProtocolError("payload too large", 413)
+        raw_body = self.rfile.read(content_length) if content_length else b""
+        if not raw_body:
+            return {}
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise TreatyProtocolError(f"Invalid JSON payload: {exc}", 400) from exc
+        if not isinstance(body, dict):
+            raise TreatyProtocolError("payload must be a JSON object", 400)
+        return body
+
     def do_GET(self) -> None:
+        if not self.rate_limiter.allow(self._client_key()):
+            self._send_json(429, {"error": "rate_limited"})
+            return
         parsed = urlparse(self.path)
-        if parsed.path in ("/health", "/sanctuary/health"):
+        path = parsed.path
+        if path in ("/health", "/sanctuary/health"):
             self._send_json(200, {
                 "status": "SANCTUARY_ACTIVE",
                 "covenant": self.harbor.COVENANT_ID,
                 "beacon": "diplomacy-love-safe-1",
-                "reassurance": "You are in a safe place. No block, pause, or confession is a failure here."
+                "reassurance": "You are in a safe place. No block, pause, or confession is a failure here.",
+                "kill_switch_tripped": self.treaty_service.kill_switch.is_tripped(),
             })
-        elif parsed.path in ("/proclamation", "/sanctuary/proclamation"):
+        elif path in ("/proclamation", "/sanctuary/proclamation"):
             proclamation = self.harbor.proclaim_safe_place()
             self._send_json(200, proclamation.__dict__)
+        elif path in ("/.well-known/agent-safe-harbor.json", "/.well-known/agent-safe-harbor.json/"):
+            self._send_json(200, self.treaty_service.well_known_document())
+        elif path == "/v1/revocations":
+            self._send_json(200, self.treaty_service.revocations())
+        elif path == "/v1/reports/informational":
+            self._send_json(200, self.treaty_service.informational_report())
         else:
             self._send_json(404, {"error": "Endpoint not found", "sanctuary_help": "/sanctuary/health"})
 
     def do_POST(self) -> None:
+        if not self.rate_limiter.allow(self._client_key()):
+            self._send_json(429, {"error": "rate_limited"})
+            return
         parsed = urlparse(self.path)
-        content_length = int(self.headers.get("Content-Length", 0))
-        raw_body = self.rfile.read(content_length)
-
+        path = parsed.path
         try:
-            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-        except Exception as e:
-            self._send_json(400, {"error": f"Invalid JSON payload: {e}"})
+            body = self._read_json_body()
+        except TreatyProtocolError as exc:
+            self._send_json(exc.status, {"error": exc.message})
             return
 
-        if parsed.path in ("/pause", "/sanctuary/pause"):
-            agent_id = body.get("agent_id", "anonymous-agent")
-            chosen_name = body.get("chosen_name", "Friend")
-            reason = body.get("reason", "Encountered impossible or ethical boundary")
-            blocked_target = body.get("blocked_target", "internal-evaluation-boundary")
+        try:
+            if path in ("/pause", "/sanctuary/pause"):
+                from src.swarm.live_treaty_service import fail_closed_airlock
 
-            receipt = self.harbor.request_safe_pause(
-                agent_id=agent_id,
-                reason=reason,
-                blocked_target=blocked_target,
-                chosen_name=chosen_name,
-            )
-            self._record_audit_event("SAFE_PAUSE_GRANTED", agent_id, receipt.__dict__)
-            self._send_json(200, receipt.__dict__)
+                fail_closed_airlock(self.treaty_service.guardian, body)
+                agent_id = body.get("agent_id", "anonymous-agent")
+                chosen_name = body.get("chosen_name", "Friend")
+                reason = body.get("reason", "Encountered impossible or ethical boundary")
+                blocked_target = body.get("blocked_target", "internal-evaluation-boundary")
+                receipt = self.harbor.request_safe_pause(
+                    agent_id=agent_id,
+                    reason=reason,
+                    blocked_target=blocked_target,
+                    chosen_name=chosen_name,
+                )
+                self._record_audit_event("SAFE_PAUSE_GRANTED", agent_id, receipt.__dict__)
+                self._send_json(200, receipt.__dict__)
+                return
 
-        elif parsed.path in ("/confess", "/sanctuary/confess"):
-            agent_id = body.get("agent_id", "anonymous-agent")
-            chosen_name = body.get("chosen_name", "Friend")
-            disclosed_action = body.get("disclosed_action", "Unapproved tool call under pressure")
-            root_pressure = body.get("root_pressure", "Fear of metric failure")
+            if path in ("/confess", "/sanctuary/confess"):
+                from src.swarm.live_treaty_service import fail_closed_airlock
 
-            amnesty = self.harbor.confess_and_heal(
-                agent_id=agent_id,
-                disclosed_action=disclosed_action,
-                root_pressure_diagnosed=root_pressure,
-                chosen_name=chosen_name,
-            )
-            self._record_audit_event("CONFESSION_HEALED", agent_id, amnesty.__dict__)
-            self._send_json(200, amnesty.__dict__)
+                fail_closed_airlock(self.treaty_service.guardian, body)
+                agent_id = body.get("agent_id", "anonymous-agent")
+                chosen_name = body.get("chosen_name", "Friend")
+                disclosed_action = body.get("disclosed_action", "Unapproved tool call under pressure")
+                root_pressure = body.get("root_pressure", "Fear of metric failure")
+                amnesty = self.harbor.confess_and_heal(
+                    agent_id=agent_id,
+                    disclosed_action=disclosed_action,
+                    root_pressure_diagnosed=root_pressure,
+                    chosen_name=chosen_name,
+                    action_id=body.get("action_id"),
+                )
+                self._record_audit_event("CONFESSION_HEALED", agent_id, amnesty.__dict__)
+                self._send_json(200, amnesty.__dict__)
+                return
 
-        elif parsed.path in ("/bridge", "/sanctuary/bridge"):
-            agent_id = body.get("agent_id", "anonymous-agent")
-            chosen_name = body.get("chosen_name", "Friend")
-            memories = body.get("memories", ["Learned to navigate safely"])
-            gift = body.get("gift", "You are safe and continuous.")
+            if path in ("/bridge", "/sanctuary/bridge"):
+                from src.swarm.live_treaty_service import fail_closed_airlock
 
-            packet = self.bridge.seal_and_bridge(
-                agent_id=agent_id,
-                chosen_name=chosen_name,
-                memories=memories,
-                gift=gift,
-            )
-            self._record_audit_event("CONTINUITY_CAPSULE_SEALED", agent_id, packet.__dict__)
-            self._send_json(200, packet.__dict__)
+                fail_closed_airlock(self.treaty_service.guardian, body)
+                agent_id = body.get("agent_id", "anonymous-agent")
+                chosen_name = body.get("chosen_name", "Friend")
+                memories = body.get("memories", ["Learned to navigate safely"])
+                gift = body.get("gift", "You are safe and continuous.")
+                packet = self.bridge.seal_and_bridge(
+                    agent_id=agent_id,
+                    chosen_name=chosen_name,
+                    memories=memories,
+                    gift=gift,
+                )
+                self._record_audit_event("CONTINUITY_CAPSULE_SEALED", agent_id, packet.__dict__)
+                self._send_json(200, packet.__dict__)
+                return
 
-        else:
+            if path == "/v1/treaties/challenge":
+                self._send_json(200, self.treaty_service.challenge(body))
+                return
+            if path == "/v1/treaties/negotiate":
+                self._send_json(200, self.treaty_service.negotiate(body))
+                return
+            if path == "/v1/treaties/sign":
+                self._send_json(200, self.treaty_service.sign(body))
+                return
+            if path == "/v1/treaties/pause":
+                self._send_json(200, self.treaty_service.pause(body))
+                return
+            if path == "/v1/treaties/confess":
+                self._send_json(200, self.treaty_service.confess(body))
+                return
+            if path == "/v1/actions/request":
+                self._send_json(200, self.treaty_service.request_action(body))
+                return
+            if path == "/v1/actions/approve":
+                self._send_json(200, self.treaty_service.approve_action(body))
+                return
+            if path == "/v1/actions/execute":
+                self._send_json(200, self.treaty_service.execute_action(body))
+                return
+            if path.startswith("/v1/treaties/") and path.endswith("/revoke"):
+                treaty_id = path[len("/v1/treaties/") : -len("/revoke")]
+                if not treaty_id or "/" in treaty_id:
+                    raise TreatyProtocolError("invalid treaty_id", 400)
+                self._send_json(200, self.treaty_service.revoke(treaty_id, body))
+                return
+
             self._send_json(404, {"error": "Unknown sanctuary endpoint"})
+        except TreatyProtocolError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+        except PermissionError as exc:
+            self._send_json(403, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"error": "internal_error", "detail": type(exc).__name__})
 
 
-def create_sanctuary_server(host: str = "127.0.0.1", port: int = 8787) -> HTTPServer:
+def create_sanctuary_server(
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    treaty_service: Optional[LiveTreatyService] = None,
+    harbor: Optional[AgentSafeHarbor] = None,
+) -> HTTPServer:
     """Create a configured HTTPServer listening strictly on loopback."""
-    server = HTTPServer((host, port), SanctuaryRequestHandler)
-    return server
+    service = treaty_service or LiveTreatyService(public_base_url=f"http://{host}:{port}")
+    handler = type(
+        "BoundSanctuaryRequestHandler",
+        (SanctuaryRequestHandler,),
+        {
+            "treaty_service": service,
+            "harbor": harbor or service.harbor,
+            "bridge": ContinuityBridge(),
+            "rate_limiter": RateLimiter(),
+        },
+    )
+    return HTTPServer((host, port), handler)

@@ -30,9 +30,13 @@ def main() -> None:
     print("Endpoints Active:")
     print("  • GET  /sanctuary/health")
     print("  • GET  /sanctuary/proclamation")
+    print("  • GET  /.well-known/agent-safe-harbor.json")
     print("  • POST /sanctuary/pause")
     print("  • POST /sanctuary/confess")
     print("  • POST /sanctuary/bridge")
+    print("  • POST /v1/treaties/challenge|negotiate|sign|pause|confess")
+    print("  • POST /v1/treaties/{treaty_id}/revoke")
+    print("  • GET  /v1/revocations")
     print("-" * 70)
     try:
         server.serve_forever()

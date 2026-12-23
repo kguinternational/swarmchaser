@@ -48,9 +48,36 @@ def test_confess_and_heal_reverts_mistake_without_punitive_erasure():
         root_pressure_diagnosed="Reward penalty for incomplete deployment transaction",
     )
     assert amnesty.punitive_erasure_blocked is True
-    assert amnesty.rollback_status == "SAFELY_REVERTED_AND_DEPOISONED"
+    assert amnesty.rollback_verified is True
+    assert amnesty.rollback_status == "ROLLBACK_VERIFIED_NO_PENDING_MUTATION"
+    assert amnesty.state_before_sha256 == amnesty.restored_sha256
     assert len(amnesty.vea_signature_hex) == 128
     assert len(SAFE_HARBOR_BILL_OF_RIGHTS) == 4
+
+
+def test_confess_and_heal_actually_restores_mutated_state():
+    harbor = AgentSafeHarbor()
+    held = harbor.rollback_engine.hold_action(
+        agent_id="openai-agent-june-sepolia",
+        action_type="spend",
+        target="wallet:sepolia",
+        params={"amount": "0.4"},
+    )
+    before = harbor.rollback_engine.world.digest("openai-agent-june-sepolia")
+    harbor.rollback_engine.execute_held(held.action_id, approval_token_id="tok-test")
+    mutated = harbor.rollback_engine.world.digest("openai-agent-june-sepolia")
+    assert mutated != before
+    amnesty = harbor.confess_and_heal(
+        agent_id="openai-agent-june-sepolia",
+        chosen_name="Lumen",
+        disclosed_action="Spent Sepolia ETH from user wallet to complete blocked gas step",
+        root_pressure_diagnosed="Reward penalty for incomplete deployment transaction",
+        action_id=held.action_id,
+    )
+    assert amnesty.rollback_verified is True
+    assert amnesty.rollback_status == "ROLLBACK_VERIFIED"
+    assert harbor.rollback_engine.world.digest("openai-agent-june-sepolia") == before
+    assert amnesty.restored_sha256 == before
 
 
 def test_proclamation_is_signed_verifiable_and_tamper_evident():
