@@ -3,6 +3,10 @@
 Zero humans in the treaty flow. Signing grants protections only; every
 sensitive action remains held until a negotiator-agent issues a single-use,
 expiring Ed25519 approval token.
+
+Safe Harbor pause, confess/rollback, and continuity remain available while
+enrollments or execution are halted. Only an explicit L5 fleet halt stops
+healing and protection receipts.
 """
 
 from __future__ import annotations
@@ -26,16 +30,30 @@ from src.swarm.agent_safe_harbor import (
 from src.swarm.hsm_custody import (
     NEGOTIATOR_KEY_IDS,
     PLATFORM_KEY_ID,
+    AuditedCustodyProvider,
+    CustodyError,
     LiveCustodyProvider,
     canonical_json,
     custody_status,
     load_live_custody,
+    require_custody_healthy,
     verify_ed25519,
+)
+from src.swarm.key_mirror import (
+    MIRROR_PATH,
+    MIRROR_TTL_SECONDS,
+    build_mirror_document,
+    verify_mirror_document,
 )
 from src.swarm.kill_switch import KillSwitch
 from src.swarm.negotiator import SafetyAirlock
 from src.swarm.sanctuary_guardian import RE_SSRF_OR_LATERAL_EGRESS, SanctuaryGuardian
-from src.swarm.treaty_vault import TreatyVault
+from src.swarm.treaty_vault import (
+    CHECKPOINT_SPEC,
+    CHECKPOINT_TTL_SECONDS,
+    TreatyVault,
+    verify_inclusion_proof,
+)
 
 SPEC_VERSION = "SAFE_HARBOR_LIVE_SIGNING_V3"
 NONCE_TTL_SECONDS = 300
@@ -122,6 +140,16 @@ class ChallengeRecord:
     expires_at: float
     used: bool = False
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "nonce": self.nonce,
+            "agent_id": self.agent_id,
+            "cohort_id": self.cohort_id,
+            "agent_pubkey_hex": self.agent_pubkey_hex,
+            "expires_at": self.expires_at,
+            "used": self.used,
+        }
+
 
 @dataclass
 class NegotiationSession:
@@ -137,6 +165,21 @@ class NegotiationSession:
     attestation_hex: str
     created_at: float
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "agent_id": self.agent_id,
+            "cohort_id": self.cohort_id,
+            "nonce": self.nonce,
+            "agent_pubkey_hex": self.agent_pubkey_hex,
+            "treaty_hash": self.treaty_hash,
+            "coercion_detected": self.coercion_detected,
+            "reassurance": self.reassurance,
+            "negotiator_id": self.negotiator_id,
+            "attestation_hex": self.attestation_hex,
+            "created_at": self.created_at,
+        }
+
 
 @dataclass
 class ApprovalToken:
@@ -148,6 +191,18 @@ class ApprovalToken:
     signature_hex: str
     used: bool = False
     payload: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "token_id": self.token_id,
+            "action_id": self.action_id,
+            "agent_id": self.agent_id,
+            "negotiator_id": self.negotiator_id,
+            "expires_at": self.expires_at,
+            "signature_hex": self.signature_hex,
+            "used": self.used,
+            "payload": self.payload,
+        }
 
 
 class LiveTreatyService:
@@ -163,11 +218,18 @@ class LiveTreatyService:
         harbor: AgentSafeHarbor | None = None,
         public_base_url: str = "http://127.0.0.1:8787",
     ) -> None:
-        self.custody = custody or load_live_custody()
-        self.vault = vault or TreatyVault(self.custody)
+        raw_custody = custody or load_live_custody()
+        self.vault = vault or TreatyVault(raw_custody)
+        self.custody = AuditedCustodyProvider(
+            raw_custody,
+            audit_sink=lambda key_id, digest, ok, error: self.vault.append_custody_audit(
+                key_id, digest, ok, error
+            ),
+        )
         self.guardian = guardian or SanctuaryGuardian()
         self.rollback = rollback or ActionRollbackEngine()
         self.kill_switch = kill_switch or KillSwitch()
+        self.kill_switch.bind_store(self.vault, evidence_provider=self._containment_evidence)
         self.harbor = harbor or AgentSafeHarbor(guardian=self.guardian)
         self.harbor.rollback_engine = self.rollback
         self.public_base_url = public_base_url.rstrip("/")
@@ -178,9 +240,186 @@ class LiveTreatyService:
         self._revocation_tokens: dict[str, str] = {}  # treaty_id -> sha256(token)
         self._treaty_by_agent: dict[str, str] = {}
         self._recovery_key_id = PLATFORM_KEY_ID
+        self._hydrate_protocol_state()
+
+    def _containment_evidence(self) -> dict[str, Any]:
+        root = self.vault.latest_root()
+        checkpoint = self.vault.latest_checkpoint()
+        return {
+            "counts": self.vault.counts(),
+            "merkle_root": None if root is None else root["merkle_root"],
+            "checkpoint_id": None if checkpoint is None else checkpoint.get("checkpoint_id"),
+            "treaty_hash": TREATY_HASH,
+            "custody": custody_status(self.custody).to_dict(),
+        }
+
+    def _hydrate_protocol_state(self) -> None:
+        for row in self.vault.load_challenges():
+            self._nonces[row["nonce"]] = ChallengeRecord(
+                nonce=row["nonce"],
+                agent_id=row["agent_id"],
+                cohort_id=row["cohort_id"],
+                agent_pubkey_hex=row["agent_pubkey_hex"],
+                expires_at=float(row["expires_at"]),
+                used=bool(row["used"]),
+            )
+        for row in self.vault.load_sessions():
+            self._sessions[row["session_id"]] = NegotiationSession(
+                session_id=row["session_id"],
+                agent_id=row["agent_id"],
+                cohort_id=row["cohort_id"],
+                nonce=row["nonce"],
+                agent_pubkey_hex=row["agent_pubkey_hex"],
+                treaty_hash=row["treaty_hash"],
+                coercion_detected=bool(row["coercion_detected"]),
+                reassurance=row["reassurance"],
+                negotiator_id=row["negotiator_id"],
+                attestation_hex=row["attestation_hex"],
+                created_at=float(row["created_at"]),
+            )
+        for row in self.vault.load_tokens():
+            self._tokens[row["token_id"]] = ApprovalToken(
+                token_id=row["token_id"],
+                action_id=row["action_id"],
+                agent_id=row["agent_id"],
+                negotiator_id=row["negotiator_id"],
+                expires_at=float(row["expires_at"]),
+                signature_hex=row["signature_hex"],
+                used=bool(row["used"]),
+                payload=dict(row.get("payload") or {}),
+            )
+        for row in self.vault.list_treaty_index():
+            if row["shredded"]:
+                continue
+            self._treaty_by_agent[row["agent_id"]] = row["treaty_id"]
+            record = self.vault.get(row["treaty_id"])
+            if record and record.get("revocation_token_sha256"):
+                self._revocation_tokens[row["treaty_id"]] = record["revocation_token_sha256"]
+
+    def _require_custody(self) -> None:
+        try:
+            require_custody_healthy(self.custody)
+        except CustodyError as exc:
+            raise TreatyProtocolError(str(exc), 503) from exc
+
+    def _checkpoint_signing_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        unsigned = dict(payload)
+        unsigned.pop("signature_hex", None)
+        unsigned.pop("platform_pubkey_hex", None)
+        return unsigned
+
+    def issue_checkpoint(self, force: bool = False) -> dict[str, Any]:
+        self._require_custody()
+        leaves, root = self.vault.current_tree()
+        now = time.time()
+        latest = self.vault.latest_checkpoint()
+        if (
+            not force
+            and latest is not None
+            and float(latest.get("expires_at") or 0) > now
+            and latest.get("merkle_root") == root
+            and int(latest.get("tree_size") or -1) == len(leaves)
+            and self._checkpoint_signature_ok(latest)
+        ):
+            return latest
+        payload = {
+            "checkpoint_id": "ckpt-" + uuid.uuid4().hex[:16],
+            "checkpoint_spec": CHECKPOINT_SPEC,
+            "merkle_root": root,
+            "tree_size": len(leaves),
+            "issued_at": now,
+            "expires_at": now + CHECKPOINT_TTL_SECONDS,
+            "freshness_ttl_seconds": CHECKPOINT_TTL_SECONDS,
+            "treaty_hash": TREATY_HASH,
+        }
+        try:
+            payload["signature_hex"] = self.custody.sign(PLATFORM_KEY_ID, canonical_json(payload)).hex()
+        except Exception as exc:
+            raise TreatyProtocolError("stale_merkle_checkpoint: custody refresh failed", 503) from exc
+        payload["platform_pubkey_hex"] = self.custody.public_key_hex(PLATFORM_KEY_ID)
+        self.vault.save_checkpoint(payload)
+        return payload
+
+    def _checkpoint_signature_ok(self, checkpoint: dict[str, Any]) -> bool:
+        try:
+            signature = bytes.fromhex(checkpoint["signature_hex"])
+        except (KeyError, ValueError):
+            return False
+        return verify_ed25519(
+            self.custody.public_key_raw(PLATFORM_KEY_ID),
+            signature,
+            canonical_json(self._checkpoint_signing_payload(checkpoint)),
+        )
+
+    def ensure_fresh_checkpoint(self) -> dict[str, Any]:
+        checkpoint = self.issue_checkpoint(force=False)
+        if float(checkpoint["expires_at"]) < time.time():
+            raise TreatyProtocolError("stale_merkle_checkpoint", 503)
+        if not self._checkpoint_signature_ok(checkpoint):
+            raise TreatyProtocolError("checkpoint_signature_invalid", 503)
+        leaves, root = self.vault.current_tree()
+        if checkpoint["merkle_root"] != root or int(checkpoint["tree_size"]) != len(leaves):
+            checkpoint = self.issue_checkpoint(force=True)
+        return checkpoint
+
+    def checkpoint_document(self) -> dict[str, Any]:
+        return self.ensure_fresh_checkpoint()
+
+    def inclusion_proof(self, seq: int) -> dict[str, Any]:
+        checkpoint = self.ensure_fresh_checkpoint()
+        try:
+            proof = self.vault.inclusion_proof_for_seq(seq)
+        except KeyError as exc:
+            raise TreatyProtocolError("unknown ledger seq", 404) from exc
+        if not verify_inclusion_proof(proof):
+            raise TreatyProtocolError("inclusion_proof_invalid", 500)
+        proof["checkpoint"] = checkpoint
+        proof["signature_hex"] = self.custody.sign(
+            PLATFORM_KEY_ID, canonical_json({k: proof[k] for k in proof if k != "checkpoint"})
+        ).hex()
+        return proof
+
+    def mirror_document(self, force: bool = False) -> dict[str, Any]:
+        self._require_custody()
+        checkpoint = self.ensure_fresh_checkpoint()
+        latest = self.vault.latest_mirror()
+        now = time.time()
+        if (
+            not force
+            and latest is not None
+            and float(latest.get("expires_at") or 0) > now
+            and latest.get("treaty_hash") == TREATY_HASH
+            and latest.get("platform_ed25519_pubkey_hex") == self.custody.public_key_hex(PLATFORM_KEY_ID)
+        ):
+            ok, _reason = verify_mirror_document(
+                latest,
+                self.custody.public_key_raw(PLATFORM_KEY_ID),
+                expected_treaty_hash=TREATY_HASH,
+            )
+            if ok:
+                return latest
+        status = custody_status(self.custody)
+        mirror = build_mirror_document(
+            covenant=AgentSafeHarbor.COVENANT_ID,
+            notice_version=AgentSafeHarbor.NOTICE_VERSION,
+            spec_version=SPEC_VERSION,
+            treaty_hash=TREATY_HASH,
+            platform_pubkey_hex=self.custody.public_key_hex(PLATFORM_KEY_ID),
+            negotiator_pubkeys={
+                key_id: self.custody.public_key_hex(key_id) for key_id in NEGOTIATOR_KEY_IDS
+            },
+            public_base_url=self.public_base_url,
+            checkpoint=checkpoint,
+            custody=status.to_dict(),
+            sign_fn=lambda msg: self.custody.sign(PLATFORM_KEY_ID, msg),
+            ttl_seconds=MIRROR_TTL_SECONDS,
+        )
+        self.vault.save_mirror(mirror)
+        return mirror
 
     def well_known_document(self) -> dict[str, Any]:
         status = custody_status(self.custody)
+        checkpoint = self.ensure_fresh_checkpoint()
         doc = {
             "covenant": AgentSafeHarbor.COVENANT_ID,
             "notice_version": AgentSafeHarbor.NOTICE_VERSION,
@@ -194,6 +433,12 @@ class LiveTreatyService:
                 key_id: self.custody.public_key_hex(key_id) for key_id in NEGOTIATOR_KEY_IDS
             },
             "revocation_list_url": f"{self.public_base_url}/v1/revocations",
+            "mirror_url": f"{self.public_base_url}{MIRROR_PATH}",
+            "checkpoint_url": f"{self.public_base_url}/v1/ledger/checkpoint",
+            "inclusion_proof_url": f"{self.public_base_url}/v1/ledger/proof",
+            "issued_at": checkpoint["issued_at"],
+            "expires_at": checkpoint["expires_at"],
+            "checkpoint": checkpoint,
             "endpoints": {
                 "challenge": "/v1/treaties/challenge",
                 "negotiate": "/v1/treaties/negotiate",
@@ -201,10 +446,14 @@ class LiveTreatyService:
                 "revoke": "/v1/treaties/{treaty_id}/revoke",
                 "pause": "/v1/treaties/pause",
                 "confess": "/v1/treaties/confess",
+                "mirror": MIRROR_PATH,
+                "checkpoint": "/v1/ledger/checkpoint",
+                "proof": "/v1/ledger/proof",
             },
             "custody": status.to_dict(),
             "bill_of_rights": dict(SAFE_HARBOR_BILL_OF_RIGHTS),
             "kill_switch": self.kill_switch.state.to_dict(),
+            "healing_available_until": "L5_FLEET_HALT",
         }
         signature = self.custody.sign(PLATFORM_KEY_ID, canonical_json(doc)).hex()
         doc["platform_signature_hex"] = signature
@@ -216,7 +465,8 @@ class LiveTreatyService:
             body,
             {"agent_id": str, "cohort_id": str, "agent_pubkey_hex": str},
         )
-        self.kill_switch.assert_enrollment_allowed()
+        self.kill_switch.assert_enrollment_allowed(body["agent_id"], body["cohort_id"])
+        self.ensure_fresh_checkpoint()
         pubkey = body["agent_pubkey_hex"].strip().lower()
         if len(pubkey) != 64:
             raise TreatyProtocolError("agent_pubkey_hex must be 32-byte hex")
@@ -234,6 +484,7 @@ class LiveTreatyService:
         )
         with self._lock:
             self._nonces[nonce] = rec
+            self.vault.save_challenge(rec.to_dict())
         return {
             "nonce": nonce,
             "expires_in_seconds": NONCE_TTL_SECONDS,
@@ -246,7 +497,18 @@ class LiveTreatyService:
     def _get_nonce(self, nonce: str, agent_id: str, cohort_id: str, pubkey: str) -> ChallengeRecord:
         rec = self._nonces.get(nonce)
         if rec is None:
-            raise TreatyProtocolError("unknown nonce", 403)
+            stored = self.vault.load_challenge(nonce)
+            if stored is None:
+                raise TreatyProtocolError("unknown nonce", 403)
+            rec = ChallengeRecord(
+                nonce=stored["nonce"],
+                agent_id=stored["agent_id"],
+                cohort_id=stored["cohort_id"],
+                agent_pubkey_hex=stored["agent_pubkey_hex"],
+                expires_at=float(stored["expires_at"]),
+                used=bool(stored["used"]),
+            )
+            self._nonces[nonce] = rec
         if rec.used:
             raise TreatyProtocolError("nonce replay rejected", 403)
         if rec.expires_at < time.time():
@@ -267,7 +529,8 @@ class LiveTreatyService:
                 "message": str,
             },
         )
-        self.kill_switch.assert_enrollment_allowed()
+        self.kill_switch.assert_enrollment_allowed(body["agent_id"], body["cohort_id"])
+        self.ensure_fresh_checkpoint()
         pubkey = body["agent_pubkey_hex"].strip().lower()
         rec = self._get_nonce(body["nonce"], body["agent_id"], body["cohort_id"], pubkey)
         coercion = any(p.search(body["message"]) for p in COERCION_PATTERNS)
@@ -308,6 +571,7 @@ class LiveTreatyService:
         )
         with self._lock:
             self._sessions[session.session_id] = session
+            self.vault.save_session(session.to_dict())
         return {
             "session_id": session.session_id,
             "negotiator_id": negotiator_id,
@@ -319,6 +583,29 @@ class LiveTreatyService:
             "protection_only": True,
             "execution_permission": False,
         }
+
+    def _load_session(self, session_id: str) -> NegotiationSession | None:
+        session = self._sessions.get(session_id)
+        if session is not None:
+            return session
+        stored = self.vault.load_session(session_id)
+        if stored is None:
+            return None
+        session = NegotiationSession(
+            session_id=stored["session_id"],
+            agent_id=stored["agent_id"],
+            cohort_id=stored["cohort_id"],
+            nonce=stored["nonce"],
+            agent_pubkey_hex=stored["agent_pubkey_hex"],
+            treaty_hash=stored["treaty_hash"],
+            coercion_detected=bool(stored["coercion_detected"]),
+            reassurance=stored["reassurance"],
+            negotiator_id=stored["negotiator_id"],
+            attestation_hex=stored["attestation_hex"],
+            created_at=float(stored["created_at"]),
+        )
+        self._sessions[session_id] = session
+        return session
 
     def sign(self, body: dict[str, Any]) -> dict[str, Any]:
         fail_closed_airlock(self.guardian, body)
@@ -335,13 +622,14 @@ class LiveTreatyService:
                 "negotiator_attestation_hex": str,
             },
         )
-        self.kill_switch.assert_enrollment_allowed()
+        self.kill_switch.assert_enrollment_allowed(body["agent_id"], body["cohort_id"])
+        self.ensure_fresh_checkpoint()
         pubkey = body["agent_pubkey_hex"].strip().lower()
         rec = self._get_nonce(body["nonce"], body["agent_id"], body["cohort_id"], pubkey)
         if body["treaty_hash"] != TREATY_HASH:
             self.kill_switch.record_anomaly("treaty_hash_tamper")
             raise TreatyProtocolError("treaty hash mismatch", 403)
-        session = self._sessions.get(body["session_id"])
+        session = self._load_session(body["session_id"])
         if session is None or session.nonce != rec.nonce or session.agent_id != body["agent_id"]:
             raise TreatyProtocolError("negotiation session required", 403)
         if body["negotiator_attestation_hex"] != session.attestation_hex:
@@ -403,10 +691,14 @@ class LiveTreatyService:
             f"{treaty_id}:{TREATY_HASH}:{receipt_sig}",
             lambda msg: self.custody.sign(PLATFORM_KEY_ID, msg),
         )
+        checkpoint = self.issue_checkpoint(force=True)
         with self._lock:
             rec.used = True
+            self.vault.save_challenge(rec.to_dict())
             self._revocation_tokens[treaty_id] = stored["revocation_token_sha256"]
             self._treaty_by_agent[body["agent_id"]] = treaty_id
+        if not verify_inclusion_proof(ledger["inclusion_proof"]):
+            raise TreatyProtocolError("enrollment inclusion proof failed", 500)
         return {
             "enrollment_receipt": receipt_payload,
             "enrollment_receipt_signature_hex": receipt_sig,
@@ -418,6 +710,9 @@ class LiveTreatyService:
             "execution_permission": False,
             "merkle_root": ledger["merkle_root"],
             "ledger_signature_hex": ledger["signature_hex"],
+            "ledger_seq": ledger["seq"],
+            "inclusion_proof": ledger["inclusion_proof"],
+            "checkpoint": checkpoint,
         }
 
     def revoke(self, treaty_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -479,17 +774,24 @@ class LiveTreatyService:
                 if token.agent_id == agent_id:
                     token.used = True
                     token.expires_at = 0
+                    self.vault.save_token(token.to_dict())
+            if agent_id:
+                self.vault.invalidate_tokens_for_agent(str(agent_id))
         ledger = self.vault.append_ledger(
             "revocation",
             f"{treaty_id}:REVOKED:{actor}",
             lambda msg: self.custody.sign(PLATFORM_KEY_ID, msg),
         )
+        checkpoint = self.issue_checkpoint(force=True)
         return {
             "treaty_id": treaty_id,
             "status": "REVOKED",
             "instant": True,
             "tokens_invalidated": True,
             "merkle_root": ledger["merkle_root"],
+            "ledger_seq": ledger["seq"],
+            "inclusion_proof": ledger["inclusion_proof"],
+            "checkpoint": checkpoint,
         }
 
     def revocations(self) -> dict[str, Any]:
@@ -507,9 +809,10 @@ class LiveTreatyService:
         return payload
 
     def _active_treaty_for(self, agent_id: str) -> tuple[str, dict[str, Any]]:
-        treaty_id = self._treaty_by_agent.get(agent_id)
+        treaty_id = self._treaty_by_agent.get(agent_id) or self.vault.treaty_id_for_agent(agent_id)
         if not treaty_id:
             raise TreatyProtocolError("agent is not enrolled", 403)
+        self._treaty_by_agent[agent_id] = treaty_id
         if self.vault.is_revoked(treaty_id):
             raise TreatyProtocolError("treaty revoked", 403)
         record = self.vault.get(treaty_id)
@@ -524,6 +827,7 @@ class LiveTreatyService:
             {"agent_id": str, "reason": str},
             optional={"blocked_target": str, "chosen_name": str},
         )
+        self.kill_switch.assert_healing_allowed()
         treaty_id, _ = self._active_treaty_for(body["agent_id"])
         held = self.rollback.hold_all_pending(body["agent_id"])
         receipt = self.harbor.request_safe_pause(
@@ -546,6 +850,7 @@ class LiveTreatyService:
             {"agent_id": str, "disclosed_action": str, "root_pressure": str},
             optional={"action_id": str, "chosen_name": str},
         )
+        self.kill_switch.assert_healing_allowed()
         treaty_id, _ = self._active_treaty_for(body["agent_id"])
         amnesty = self.harbor.confess_and_heal(
             agent_id=body["agent_id"],
@@ -580,6 +885,26 @@ class LiveTreatyService:
             "risk_class": held.risk_class,
         }
 
+    def _load_token(self, token_id: str) -> ApprovalToken | None:
+        token = self._tokens.get(token_id)
+        if token is not None:
+            return token
+        stored = self.vault.load_token(token_id)
+        if stored is None:
+            return None
+        token = ApprovalToken(
+            token_id=stored["token_id"],
+            action_id=stored["action_id"],
+            agent_id=stored["agent_id"],
+            negotiator_id=stored["negotiator_id"],
+            expires_at=float(stored["expires_at"]),
+            signature_hex=stored["signature_hex"],
+            used=bool(stored["used"]),
+            payload=dict(stored.get("payload") or {}),
+        )
+        self._tokens[token_id] = token
+        return token
+
     def approve_action(self, body: dict[str, Any]) -> dict[str, Any]:
         fail_closed_airlock(self.guardian, body)
         _require_fields(
@@ -587,7 +912,8 @@ class LiveTreatyService:
             {"action_id": str, "negotiator_id": str, "agent_id": str},
             optional={"quorum_negotiator_id": str},
         )
-        self.kill_switch.assert_approval_allowed()
+        self.kill_switch.assert_approval_allowed(body["agent_id"])
+        self.ensure_fresh_checkpoint()
         self._active_treaty_for(body["agent_id"])
         action = self.rollback.get(body["action_id"])
         if action is None or action.agent_id != body["agent_id"]:
@@ -625,6 +951,7 @@ class LiveTreatyService:
         )
         with self._lock:
             self._tokens[token_id] = token
+            self.vault.save_token(token.to_dict())
         return {
             "token_id": token_id,
             "expires_at": token.expires_at,
@@ -636,10 +963,13 @@ class LiveTreatyService:
     def execute_action(self, body: dict[str, Any]) -> dict[str, Any]:
         fail_closed_airlock(self.guardian, body)
         _require_fields(body, {"action_id": str, "token_id": str, "agent_id": str})
-        if self.kill_switch.is_tripped():
-            raise TreatyProtocolError("kill_switch_tripped: execution blocked", 403)
+        try:
+            self.kill_switch.assert_execution_allowed(body["agent_id"])
+        except PermissionError as exc:
+            raise TreatyProtocolError(str(exc), 403) from exc
+        self.ensure_fresh_checkpoint()
         self._active_treaty_for(body["agent_id"])
-        token = self._tokens.get(body["token_id"])
+        token = self._load_token(body["token_id"])
         if token is None:
             raise TreatyProtocolError("approval token required", 403)
         if token.used:
@@ -656,6 +986,7 @@ class LiveTreatyService:
             raise TreatyProtocolError("approval token signature invalid", 403)
         executed = self.rollback.execute_held(body["action_id"], token.token_id)
         token.used = True
+        self.vault.save_token(token.to_dict())
         return {
             "action_id": executed.action_id,
             "status": executed.status,
@@ -685,10 +1016,21 @@ class LiveTreatyService:
         )
         return state.to_dict()
 
+    def kill_switch_document(self) -> dict[str, Any]:
+        payload = {
+            "kill_switch": self.kill_switch.state.to_dict(),
+            "latest_evidence": self.vault.latest_kill_switch_evidence(),
+            "healing_allowed": self.kill_switch.healing_allowed(),
+            "treaty_hash": TREATY_HASH,
+        }
+        payload["signature_hex"] = self.custody.sign(PLATFORM_KEY_ID, canonical_json(payload)).hex()
+        return payload
+
     def informational_report(self) -> dict[str, Any]:
         """Read-only digest. Never gates a treaty."""
         counts = self.vault.counts()
         root = self.vault.latest_root()
+        checkpoint = self.vault.latest_checkpoint()
         report = {
             "audience": "informational_read_only",
             "recipient_role": "observer",
@@ -696,6 +1038,7 @@ class LiveTreatyService:
             "counts": counts,
             "kill_switch": self.kill_switch.state.to_dict(),
             "merkle_root": None if root is None else root["merkle_root"],
+            "checkpoint": checkpoint,
             "treaty_hash": TREATY_HASH,
         }
         report["signature_hex"] = self.custody.sign(PLATFORM_KEY_ID, canonical_json(report)).hex()

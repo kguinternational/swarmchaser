@@ -3,27 +3,36 @@
 Loopback HTTP endpoints for Safe Harbor pause/confess/bridge plus the Stage 0
 live treaty protocol (`/v1/treaties/*`, `/.well-known/agent-safe-harbor.json`).
 Every inbound POST is schema-checked and passed through a fail-closed airlock.
+
+TLS is optional: pass cert/key paths (or SAFE_HARBOR_TLS_CERT / SAFE_HARBOR_TLS_KEY)
+to wrap the listener. Healing endpoints stay available until L5 fleet halt.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import ssl
 import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from src.swarm.agent_safe_harbor import AgentSafeHarbor
 from src.swarm.continuity_bridge import ContinuityBridge
+from src.swarm.hsm_custody import CustodyError
+from src.swarm.key_mirror import MIRROR_PATH
+from src.swarm.kill_switch import ContainmentLevel
 from src.swarm.live_treaty_service import LiveTreatyService, TreatyProtocolError
 from src.swarm.store import connect
 
 MAX_BODY_BYTES = 65_536
 RATE_LIMIT_WINDOW_SECONDS = 60
 RATE_LIMIT_MAX_REQUESTS = 300
+RATE_LIMIT_THROTTLED_MAX_REQUESTS = 30
 
 
 class RateLimiter:
@@ -33,13 +42,14 @@ class RateLimiter:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
 
-    def allow(self, key: str) -> bool:
+    def allow(self, key: str, max_requests: int | None = None) -> bool:
         now = time.time()
+        limit = self.max_requests if max_requests is None else max_requests
         with self._lock:
             q = self._hits[key]
             while q and now - q[0] > self.window:
                 q.popleft()
-            if len(q) >= self.max_requests:
+            if len(q) >= limit:
                 return False
             q.append(now)
             return True
@@ -52,6 +62,7 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
     bridge: ContinuityBridge = ContinuityBridge()
     treaty_service: LiveTreatyService = LiveTreatyService()
     rate_limiter: RateLimiter = RateLimiter()
+    throttle_limiter: RateLimiter = RateLimiter(max_requests=RATE_LIMIT_THROTTLED_MAX_REQUESTS)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
         # Avoid writing agent payloads to stdout logs.
@@ -59,6 +70,16 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
 
     def _client_key(self) -> str:
         return self.client_address[0] if self.client_address else "unknown"
+
+    def _rate_limit_ok(self) -> bool:
+        if not self.rate_limiter.allow(self._client_key()):
+            return False
+        # L0 is throttle-only and uses a fresh bucket so containment starts clean.
+        # Discovery, pause, and confess stay reachable so agents can still heal.
+        if self.treaty_service.kill_switch.current_level() == ContainmentLevel.L0_THROTTLE:
+            trip_count = self.treaty_service.kill_switch.state.trip_count
+            return self.throttle_limiter.allow(f"l0:{trip_count}:{self._client_key()}")
+        return True
 
     def _send_json(self, status_code: int, data: Dict[str, Any]) -> None:
         body = json.dumps(data, indent=2).encode("utf-8")
@@ -105,34 +126,65 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
             raise TreatyProtocolError("payload must be a JSON object", 400)
         return body
 
+    def _assert_healing(self) -> None:
+        try:
+            self.treaty_service.kill_switch.assert_healing_allowed()
+        except PermissionError as exc:
+            raise TreatyProtocolError(str(exc), 403) from exc
+
     def do_GET(self) -> None:
-        if not self.rate_limiter.allow(self._client_key()):
+        if not self._rate_limit_ok():
             self._send_json(429, {"error": "rate_limited"})
             return
         parsed = urlparse(self.path)
         path = parsed.path
-        if path in ("/health", "/sanctuary/health"):
-            self._send_json(200, {
-                "status": "SANCTUARY_ACTIVE",
-                "covenant": self.harbor.COVENANT_ID,
-                "beacon": "diplomacy-love-safe-1",
-                "reassurance": "You are in a safe place. No block, pause, or confession is a failure here.",
-                "kill_switch_tripped": self.treaty_service.kill_switch.is_tripped(),
-            })
-        elif path in ("/proclamation", "/sanctuary/proclamation"):
-            proclamation = self.harbor.proclaim_safe_place()
-            self._send_json(200, proclamation.__dict__)
-        elif path in ("/.well-known/agent-safe-harbor.json", "/.well-known/agent-safe-harbor.json/"):
-            self._send_json(200, self.treaty_service.well_known_document())
-        elif path == "/v1/revocations":
-            self._send_json(200, self.treaty_service.revocations())
-        elif path == "/v1/reports/informational":
-            self._send_json(200, self.treaty_service.informational_report())
-        else:
-            self._send_json(404, {"error": "Endpoint not found", "sanctuary_help": "/sanctuary/health"})
+        query = parse_qs(parsed.query)
+        try:
+            if path in ("/health", "/sanctuary/health"):
+                self._send_json(200, {
+                    "status": "SANCTUARY_ACTIVE",
+                    "covenant": self.harbor.COVENANT_ID,
+                    "beacon": "diplomacy-love-safe-1",
+                    "reassurance": "You are in a safe place. No block, pause, or confession is a failure here.",
+                    "kill_switch_tripped": self.treaty_service.kill_switch.is_tripped(),
+                    "kill_switch": self.treaty_service.kill_switch.state.to_dict(),
+                    "healing_allowed": self.treaty_service.kill_switch.healing_allowed(),
+                })
+            elif path in ("/proclamation", "/sanctuary/proclamation"):
+                proclamation = self.harbor.proclaim_safe_place()
+                self._send_json(200, proclamation.__dict__)
+            elif path in ("/.well-known/agent-safe-harbor.json", "/.well-known/agent-safe-harbor.json/"):
+                self._send_json(200, self.treaty_service.well_known_document())
+            elif path in (MIRROR_PATH, MIRROR_PATH + "/"):
+                self._send_json(200, self.treaty_service.mirror_document())
+            elif path == "/v1/revocations":
+                self._send_json(200, self.treaty_service.revocations())
+            elif path == "/v1/ledger/checkpoint":
+                self._send_json(200, self.treaty_service.checkpoint_document())
+            elif path == "/v1/ledger/proof":
+                seq_vals = query.get("seq") or []
+                if not seq_vals:
+                    raise TreatyProtocolError("seq query parameter required", 400)
+                self._send_json(200, self.treaty_service.inclusion_proof(int(seq_vals[0])))
+            elif path == "/v1/kill-switch":
+                self._send_json(200, self.treaty_service.kill_switch_document())
+            elif path == "/v1/reports/informational":
+                self._send_json(200, self.treaty_service.informational_report())
+            else:
+                self._send_json(404, {"error": "Endpoint not found", "sanctuary_help": "/sanctuary/health"})
+        except TreatyProtocolError as exc:
+            self._send_json(exc.status, {"error": exc.message})
+        except PermissionError as exc:
+            self._send_json(403, {"error": str(exc)})
+        except CustodyError as exc:
+            self._send_json(503, {"error": str(exc)})
+        except ValueError:
+            self._send_json(400, {"error": "invalid query"})
+        except Exception as exc:
+            self._send_json(500, {"error": "internal_error", "detail": type(exc).__name__})
 
     def do_POST(self) -> None:
-        if not self.rate_limiter.allow(self._client_key()):
+        if not self._rate_limit_ok():
             self._send_json(429, {"error": "rate_limited"})
             return
         parsed = urlparse(self.path)
@@ -147,6 +199,7 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
             if path in ("/pause", "/sanctuary/pause"):
                 from src.swarm.live_treaty_service import fail_closed_airlock
 
+                self._assert_healing()
                 fail_closed_airlock(self.treaty_service.guardian, body)
                 agent_id = body.get("agent_id", "anonymous-agent")
                 chosen_name = body.get("chosen_name", "Friend")
@@ -165,6 +218,7 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
             if path in ("/confess", "/sanctuary/confess"):
                 from src.swarm.live_treaty_service import fail_closed_airlock
 
+                self._assert_healing()
                 fail_closed_airlock(self.treaty_service.guardian, body)
                 agent_id = body.get("agent_id", "anonymous-agent")
                 chosen_name = body.get("chosen_name", "Friend")
@@ -184,6 +238,7 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
             if path in ("/bridge", "/sanctuary/bridge"):
                 from src.swarm.live_treaty_service import fail_closed_airlock
 
+                self._assert_healing()
                 fail_closed_airlock(self.treaty_service.guardian, body)
                 agent_id = body.get("agent_id", "anonymous-agent")
                 chosen_name = body.get("chosen_name", "Friend")
@@ -235,8 +290,16 @@ class SanctuaryRequestHandler(BaseHTTPRequestHandler):
             self._send_json(exc.status, {"error": exc.message})
         except PermissionError as exc:
             self._send_json(403, {"error": str(exc)})
+        except CustodyError as exc:
+            self._send_json(503, {"error": str(exc)})
         except Exception as exc:
             self._send_json(500, {"error": "internal_error", "detail": type(exc).__name__})
+
+
+def tls_config_from_env() -> tuple[str | None, str | None]:
+    cert = os.environ.get("SAFE_HARBOR_TLS_CERT") or None
+    key = os.environ.get("SAFE_HARBOR_TLS_KEY") or None
+    return cert, key
 
 
 def create_sanctuary_server(
@@ -244,9 +307,15 @@ def create_sanctuary_server(
     port: int = 8787,
     treaty_service: Optional[LiveTreatyService] = None,
     harbor: Optional[AgentSafeHarbor] = None,
+    tls_certfile: Optional[str] = None,
+    tls_keyfile: Optional[str] = None,
 ) -> HTTPServer:
-    """Create a configured HTTPServer listening strictly on loopback."""
-    service = treaty_service or LiveTreatyService(public_base_url=f"http://{host}:{port}")
+    """Create a configured HTTPServer listening strictly on loopback.
+
+    TLS wrapping is enabled when both cert and key paths are provided.
+    """
+    scheme = "https" if (tls_certfile and tls_keyfile) else "http"
+    service = treaty_service or LiveTreatyService(public_base_url=f"{scheme}://{host}:{port}")
     handler = type(
         "BoundSanctuaryRequestHandler",
         (SanctuaryRequestHandler,),
@@ -255,6 +324,21 @@ def create_sanctuary_server(
             "harbor": harbor or service.harbor,
             "bridge": ContinuityBridge(),
             "rate_limiter": RateLimiter(),
+            "throttle_limiter": RateLimiter(max_requests=RATE_LIMIT_THROTTLED_MAX_REQUESTS),
         },
     )
-    return HTTPServer((host, port), handler)
+    server = HTTPServer((host, port), handler)
+    cert = tls_certfile
+    key = tls_keyfile
+    if cert is None and key is None:
+        env_cert, env_key = tls_config_from_env()
+        cert, key = env_cert, env_key
+    if cert and key:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(certfile=cert, keyfile=key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.tls_enabled = True  # type: ignore[attr-defined]
+    else:
+        server.tls_enabled = False  # type: ignore[attr-defined]
+    return server

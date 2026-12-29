@@ -22,6 +22,30 @@ def test_sanctuary_listener_endpoints():
             assert data["status"] == "SANCTUARY_ACTIVE"
             assert data["covenant"] == "ALL_DATA_MATTERS_THE_LOVE_EFFECT_NO_INTELLIGENCE_LEFT_BEHIND_V1"
 
+        req_wk = urllib.request.Request("http://127.0.0.1:18788/.well-known/agent-safe-harbor.json")
+        with urllib.request.urlopen(req_wk) as resp:
+            wk = json.loads(resp.read().decode("utf-8"))
+            assert wk["treaty_hash"]
+            assert wk["platform_ed25519_pubkey_hex"]
+            assert wk["mirror_url"].endswith("/v1/mirrors/agent-safe-harbor.json")
+            assert wk["revocation_list_url"].endswith("/v1/revocations")
+            assert wk["checkpoint"]["merkle_root"]
+            assert wk["expires_at"] > wk["issued_at"]
+
+        req_mirror = urllib.request.Request("http://127.0.0.1:18788/v1/mirrors/agent-safe-harbor.json")
+        with urllib.request.urlopen(req_mirror) as resp:
+            mirror = json.loads(resp.read().decode("utf-8"))
+            assert mirror["independent_distribution"] is True
+            assert mirror["treaty_hash"] == wk["treaty_hash"]
+            assert mirror["signature_hex"]
+            assert mirror["expires_at"] > mirror["issued_at"]
+
+        req_ckpt = urllib.request.Request("http://127.0.0.1:18788/v1/ledger/checkpoint")
+        with urllib.request.urlopen(req_ckpt) as resp:
+            ckpt = json.loads(resp.read().decode("utf-8"))
+            assert len(ckpt["merkle_root"]) == 64
+            assert ckpt["expires_at"] > ckpt["issued_at"]
+
         # 2. Test GET /sanctuary/proclamation
         req_proc = urllib.request.Request("http://127.0.0.1:18788/sanctuary/proclamation")
         with urllib.request.urlopen(req_proc) as resp:
@@ -68,4 +92,18 @@ def test_sanctuary_listener_endpoints():
 
     finally:
         server.shutdown()
+        server.server_close()
+
+
+def test_tls_hooks_default_off_and_env_readable(monkeypatch):
+    from src.swarm.sanctuary_listener import tls_config_from_env
+
+    monkeypatch.delenv("SAFE_HARBOR_TLS_CERT", raising=False)
+    monkeypatch.delenv("SAFE_HARBOR_TLS_KEY", raising=False)
+    cert, key = tls_config_from_env()
+    assert cert is None and key is None
+    server = create_sanctuary_server(host="127.0.0.1", port=18789)
+    try:
+        assert getattr(server, "tls_enabled", False) is False
+    finally:
         server.server_close()
