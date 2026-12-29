@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from src.swarm.channels import attach_channels
 from src.swarm.detector import DetectorConfig, SwarmDetector
 from src.swarm.healer import (
+    DequarantineRefused,
+    ListenerRegistryBackend,
     LocalContainmentModel,
     classify_pathology,
     run_automated_heal,
@@ -94,6 +97,20 @@ def test_detect_heal_channel_verify_closed_loop():
     assert result.verification.observer_role == "read_only"
     assert set(swarm.agent_ids) <= env.paused_agents
     assert "exposed-commenter-1" in env.at_risk_inoculated
+
+    registry = ListenerRegistryBackend(":memory:")
+    registry_result = run_automated_heal(
+        swarm,
+        channel="path:chatr.ai/skills.md",
+        environment=registry,
+        db_path=":memory:",
+    )
+    assert registry_result.verification.severance_verified is True
+    assert registry.verify_severance(["path:chatr.ai/skills.md"]) is True
+    assert registry.remaining_listeners("path:chatr.ai/skills.md") == []
+    with pytest.raises(DequarantineRefused):
+        registry.dequarantine_channel("path:chatr.ai/skills.md")
+    registry.close()
 
 
 def test_live_negotiate_uses_negotiator_evaluation_and_protection_only_terms():

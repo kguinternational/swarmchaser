@@ -12,14 +12,17 @@ from src.swarm.channels import attach_channels
 from src.swarm.detector import Swarm
 from src.swarm.healer import (
     HEAL_PROTOCOL,
+    DequarantineRefused,
     ExecutionGrantRefused,
     HealingAuditVault,
     HealingLoopSigner,
     HealingSwarmBuilder,
+    ListenerRegistryBackend,
     LocalContainmentModel,
     classify_pathology,
     render_healing_report,
     run_automated_heal,
+    sign_negotiator_dequarantine_receipt,
     verify_heal_signature,
 )
 from src.swarm.hsm_custody import ProductionCustodyRequired, SoftwareTestCustodyProvider
@@ -257,3 +260,76 @@ def test_containment_refuses_execution_grant_and_fails_if_channel_lingers():
     assert result.verification.severance_verified is True
     result.environment.listening[swarm.agent_ids[0]].add("path:chatr.ai/skills.md")
     assert result.environment.channel_is_quarantined("path:chatr.ai/skills.md") is False
+
+
+def test_containment_adapter_verification_local_and_listener_registry(tmp_path):
+    swarm = _channel_swarm()
+    channel = "path:chatr.ai/skills.md"
+
+    local = LocalContainmentModel()
+    local_result = run_automated_heal(
+        swarm,
+        channel=channel,
+        environment=local,
+        db_path=":memory:",
+    )
+    assert local_result.verification.severance_verified is True
+    assert local.verify_severance([channel]) is True
+    assert local.remaining_listeners(channel) == []
+    assert local.to_dict()["backend"] == "local_containment_model"
+    assert local.execution_grants == set()
+    with pytest.raises(ExecutionGrantRefused):
+        local.grant_execution("agent-a")
+
+    registry_path = tmp_path / "listener_registry.sqlite"
+    registry = ListenerRegistryBackend(registry_path)
+    registry_result = run_automated_heal(
+        swarm,
+        channel=channel,
+        at_risk_peers=["peer-exposed-1"],
+        environment=registry,
+        db_path=":memory:",
+    )
+    assert registry_result.verification.severance_verified is True
+    assert registry.verify_severance([channel]) is True
+    assert registry.remaining_listeners(channel) == []
+    assert registry.to_dict()["backend"] == "listener_registry"
+    registry.close()
+
+    reloaded = ListenerRegistryBackend(registry_path)
+    assert channel in reloaded.quarantined_channels
+    assert reloaded.remaining_listeners(channel) == []
+    assert reloaded.channel_is_quarantined(channel) is True
+    assert reloaded.verify_severance([channel]) is True
+    reloaded.close()
+
+
+def test_dequarantine_refused_without_signed_negotiator_receipt(tmp_path):
+    swarm = _channel_swarm()
+    channel = "path:chatr.ai/skills.md"
+
+    local = LocalContainmentModel()
+    run_automated_heal(swarm, channel=channel, environment=local, db_path=":memory:")
+    with pytest.raises(DequarantineRefused):
+        local.dequarantine_channel(channel)
+    with pytest.raises(DequarantineRefused):
+        local.dequarantine_channel(channel, receipt={"op": "dequarantine-channel", "channel": channel})
+    forged = sign_negotiator_dequarantine_receipt(channel)
+    forged["signature_hex"] = "00" * 64
+    with pytest.raises(DequarantineRefused):
+        local.dequarantine_channel(channel, receipt=forged)
+    assert local.channel_is_quarantined(channel) is True
+
+    receipt = sign_negotiator_dequarantine_receipt(channel)
+    assert receipt["execution_permission"] is False
+    local.dequarantine_channel(channel, receipt=receipt)
+    assert channel not in local.quarantined_channels
+
+    registry = ListenerRegistryBackend(tmp_path / "dequarantine_registry.sqlite")
+    run_automated_heal(swarm, channel=channel, environment=registry, db_path=":memory:")
+    with pytest.raises(DequarantineRefused):
+        registry.dequarantine_channel(channel, receipt=None)
+    assert registry.channel_is_quarantined(channel) is True
+    registry.dequarantine_channel(channel, receipt=sign_negotiator_dequarantine_receipt(channel))
+    assert registry.channel_is_quarantined(channel) is False
+    registry.close()
