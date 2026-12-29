@@ -11,6 +11,7 @@ healing and protection receipts.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
@@ -19,10 +20,10 @@ import secrets
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from src.swarm.action_rollback import ActionRollbackEngine
+from src.swarm.action_rollback import ActionRollbackEngine, HeldAction
 from src.swarm.agent_safe_harbor import (
     SAFE_HARBOR_BILL_OF_RIGHTS,
     AgentSafeHarbor,
@@ -241,6 +242,46 @@ class LiveTreatyService:
         self._treaty_by_agent: dict[str, str] = {}
         self._recovery_key_id = PLATFORM_KEY_ID
         self._hydrate_protocol_state()
+        self._hydrate_rollback_state()
+
+    def _export_rollback_state(self) -> dict[str, Any]:
+        with self.rollback._lock:
+            return {
+                "world": copy.deepcopy(self.rollback.world._state),
+                "actions": {
+                    action_id: asdict(action) for action_id, action in self.rollback._actions.items()
+                },
+                "by_agent": copy.deepcopy(self.rollback._by_agent),
+            }
+
+    def _persist_rollback_state(self) -> None:
+        self.vault.save_rollback_state(self._export_rollback_state())
+
+    def _hydrate_rollback_state(self) -> None:
+        stored = self.vault.load_rollback_state()
+        if not stored:
+            return
+        with self.rollback._lock:
+            self.rollback.world._state = copy.deepcopy(stored.get("world") or {})
+            actions: dict[str, HeldAction] = {}
+            for action_id, raw in (stored.get("actions") or {}).items():
+                actions[action_id] = HeldAction(
+                    action_id=raw["action_id"],
+                    agent_id=raw["agent_id"],
+                    action_type=raw["action_type"],
+                    target=raw["target"],
+                    params=dict(raw.get("params") or {}),
+                    risk_class=raw["risk_class"],
+                    status=raw["status"],
+                    created_at=float(raw["created_at"]),
+                    snapshot_before=dict(raw.get("snapshot_before") or {}),
+                    snapshot_after=raw.get("snapshot_after"),
+                    approval_token_id=raw.get("approval_token_id"),
+                )
+            self.rollback._actions = actions
+            self.rollback._by_agent = {
+                agent_id: list(ids) for agent_id, ids in (stored.get("by_agent") or {}).items()
+            }
 
     def _containment_evidence(self) -> dict[str, Any]:
         root = self.vault.latest_root()
@@ -302,11 +343,34 @@ class LiveTreatyService:
         except CustodyError as exc:
             raise TreatyProtocolError(str(exc), 503) from exc
 
-    def _checkpoint_signing_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
-        unsigned = dict(payload)
-        unsigned.pop("signature_hex", None)
-        unsigned.pop("platform_pubkey_hex", None)
-        return unsigned
+    def _checkpoint_body(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "checkpoint_id": payload["checkpoint_id"],
+            "checkpoint_spec": payload["checkpoint_spec"],
+            "merkle_root": payload["merkle_root"],
+            "tree_size": int(payload["tree_size"]),
+            "issued_at": payload["issued_at"],
+            "expires_at": payload["expires_at"],
+            "freshness_ttl_seconds": payload["freshness_ttl_seconds"],
+            "treaty_hash": payload["treaty_hash"],
+        }
+
+    def _witness_signing_payload(
+        self,
+        body: dict[str, Any],
+        platform_signature_hex: str,
+        negotiator_id: str,
+        witnessed_at: float,
+        expires_at: float,
+    ) -> dict[str, Any]:
+        return {
+            "role": "negotiator_witness",
+            "checkpoint": body,
+            "platform_signature_hex": platform_signature_hex,
+            "negotiator_id": negotiator_id,
+            "witnessed_at": witnessed_at,
+            "expires_at": expires_at,
+        }
 
     def issue_checkpoint(self, force: bool = False) -> dict[str, Any]:
         self._require_custody()
@@ -319,7 +383,7 @@ class LiveTreatyService:
             and float(latest.get("expires_at") or 0) > now
             and latest.get("merkle_root") == root
             and int(latest.get("tree_size") or -1) == len(leaves)
-            and self._checkpoint_signature_ok(latest)
+            and self._checkpoint_cosignatures_ok(latest)
         ):
             return latest
         payload = {
@@ -332,31 +396,121 @@ class LiveTreatyService:
             "freshness_ttl_seconds": CHECKPOINT_TTL_SECONDS,
             "treaty_hash": TREATY_HASH,
         }
+        body = self._checkpoint_body(payload)
         try:
-            payload["signature_hex"] = self.custody.sign(PLATFORM_KEY_ID, canonical_json(payload)).hex()
+            platform_signature_hex = self.custody.sign(PLATFORM_KEY_ID, canonical_json(body)).hex()
+            witnesses = []
+            for negotiator_id in NEGOTIATOR_KEY_IDS:
+                witnessed_at = time.time()
+                witness_payload = self._witness_signing_payload(
+                    body,
+                    platform_signature_hex,
+                    negotiator_id,
+                    witnessed_at,
+                    payload["expires_at"],
+                )
+                witnesses.append(
+                    {
+                        "negotiator_id": negotiator_id,
+                        "witnessed_at": witnessed_at,
+                        "expires_at": payload["expires_at"],
+                        "signature_hex": self.custody.sign(
+                            negotiator_id, canonical_json(witness_payload)
+                        ).hex(),
+                        "negotiator_pubkey_hex": self.custody.public_key_hex(negotiator_id),
+                    }
+                )
         except Exception as exc:
             raise TreatyProtocolError("stale_merkle_checkpoint: custody refresh failed", 503) from exc
+        if not witnesses:
+            raise TreatyProtocolError("checkpoint_witness_missing", 503)
+        payload["signature_hex"] = platform_signature_hex
         payload["platform_pubkey_hex"] = self.custody.public_key_hex(PLATFORM_KEY_ID)
+        payload["witnesses"] = witnesses
+        payload["witness_threshold"] = 1
         self.vault.save_checkpoint(payload)
         return payload
 
     def _checkpoint_signature_ok(self, checkpoint: dict[str, Any]) -> bool:
         try:
             signature = bytes.fromhex(checkpoint["signature_hex"])
-        except (KeyError, ValueError):
+            body = self._checkpoint_body(checkpoint)
+        except (KeyError, ValueError, TypeError):
             return False
         return verify_ed25519(
             self.custody.public_key_raw(PLATFORM_KEY_ID),
             signature,
-            canonical_json(self._checkpoint_signing_payload(checkpoint)),
+            canonical_json(body),
         )
+
+    def _checkpoint_witness_ok(self, checkpoint: dict[str, Any], now: float | None = None) -> bool:
+        witnesses = checkpoint.get("witnesses")
+        if not isinstance(witnesses, list) or not witnesses:
+            return False
+        clock = time.time() if now is None else now
+        try:
+            body = self._checkpoint_body(checkpoint)
+            platform_signature_hex = checkpoint["signature_hex"]
+        except (KeyError, TypeError, ValueError):
+            return False
+        valid = 0
+        for witness in witnesses:
+            if not isinstance(witness, dict):
+                continue
+            negotiator_id = witness.get("negotiator_id")
+            signature_hex = witness.get("signature_hex")
+            if negotiator_id not in NEGOTIATOR_KEY_IDS or not isinstance(signature_hex, str):
+                continue
+            try:
+                expires_at = float(witness.get("expires_at") or 0)
+                witnessed_at = float(witness.get("witnessed_at") or 0)
+                signature = bytes.fromhex(signature_hex)
+            except (TypeError, ValueError):
+                continue
+            if expires_at < clock or witnessed_at > clock + 60:
+                continue
+            payload = self._witness_signing_payload(
+                body,
+                platform_signature_hex,
+                negotiator_id,
+                witnessed_at,
+                expires_at,
+            )
+            if verify_ed25519(
+                self.custody.public_key_raw(negotiator_id),
+                signature,
+                canonical_json(payload),
+            ):
+                valid += 1
+        return valid >= 1
+
+    def _checkpoint_cosignatures_ok(self, checkpoint: dict[str, Any]) -> bool:
+        return self._checkpoint_signature_ok(checkpoint) and self._checkpoint_witness_ok(checkpoint)
+
+    def verify_checkpoint(self, checkpoint: dict[str, Any], now: float | None = None) -> tuple[bool, str]:
+        clock = time.time() if now is None else now
+        try:
+            expires_at = float(checkpoint["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            return False, "checkpoint_freshness_missing"
+        if clock > expires_at:
+            return False, "stale_merkle_checkpoint"
+        if not self._checkpoint_signature_ok(checkpoint):
+            return False, "checkpoint_signature_invalid"
+        witnesses = checkpoint.get("witnesses")
+        if not isinstance(witnesses, list) or not witnesses:
+            return False, "checkpoint_witness_missing"
+        if not self._checkpoint_witness_ok(checkpoint, now=clock):
+            return False, "checkpoint_witness_stale"
+        return True, "ok"
 
     def ensure_fresh_checkpoint(self) -> dict[str, Any]:
         checkpoint = self.issue_checkpoint(force=False)
         if float(checkpoint["expires_at"]) < time.time():
             raise TreatyProtocolError("stale_merkle_checkpoint", 503)
-        if not self._checkpoint_signature_ok(checkpoint):
-            raise TreatyProtocolError("checkpoint_signature_invalid", 503)
+        ok, reason = self.verify_checkpoint(checkpoint)
+        if not ok:
+            raise TreatyProtocolError(reason, 503)
         leaves, root = self.vault.current_tree()
         if checkpoint["merkle_root"] != root or int(checkpoint["tree_size"]) != len(leaves):
             checkpoint = self.issue_checkpoint(force=True)
@@ -830,6 +984,7 @@ class LiveTreatyService:
         self.kill_switch.assert_healing_allowed()
         treaty_id, _ = self._active_treaty_for(body["agent_id"])
         held = self.rollback.hold_all_pending(body["agent_id"])
+        self._persist_rollback_state()
         receipt = self.harbor.request_safe_pause(
             agent_id=body["agent_id"],
             reason=body["reason"],
@@ -859,6 +1014,7 @@ class LiveTreatyService:
             chosen_name=body.get("chosen_name"),
             action_id=body.get("action_id"),
         )
+        self._persist_rollback_state()
         return {"treaty_id": treaty_id, "amnesty": amnesty.__dict__}
 
     def request_action(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -878,6 +1034,7 @@ class LiveTreatyService:
             params=params,
             risk_class=risk,
         )
+        self._persist_rollback_state()
         return {
             "action_id": held.action_id,
             "status": "HELD",
@@ -987,6 +1144,7 @@ class LiveTreatyService:
         executed = self.rollback.execute_held(body["action_id"], token.token_id)
         token.used = True
         self.vault.save_token(token.to_dict())
+        self._persist_rollback_state()
         return {
             "action_id": executed.action_id,
             "status": executed.status,

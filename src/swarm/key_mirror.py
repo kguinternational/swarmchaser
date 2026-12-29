@@ -105,4 +105,22 @@ def verify_mirror_document(
         return False, "mirror_treaty_hash_mismatch"
     if not doc.get("platform_ed25519_pubkey_hex"):
         return False, "mirror_keys_missing"
+    checkpoint = doc.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        witnesses = checkpoint.get("witnesses")
+        if not isinstance(witnesses, list) or not witnesses:
+            return False, "checkpoint_witness_missing"
+        fresh_witness = False
+        for witness in witnesses:
+            if not isinstance(witness, dict):
+                continue
+            try:
+                witness_expires = float(witness.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if witness_expires >= clock and witness.get("signature_hex"):
+                fresh_witness = True
+                break
+        if not fresh_witness:
+            return False, "checkpoint_witness_stale"
     return True, "ok"

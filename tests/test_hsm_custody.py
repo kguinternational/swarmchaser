@@ -47,6 +47,30 @@ def test_production_pkcs11_fails_closed_without_token_config(monkeypatch):
         load_live_custody(mode="production", provider_name="pkcs11")
 
 
+def test_labelled_pkcs11_or_kms_config_without_credentials_refuses_to_start(monkeypatch):
+    from src.swarm.live_treaty_service import LiveTreatyService
+
+    monkeypatch.setenv("SAFE_HARBOR_MODE", "production")
+    monkeypatch.setenv("SAFE_HARBOR_CUSTODY_PROVIDER", "pkcs11")
+    monkeypatch.setenv("SAFE_HARBOR_PKCS11_MODULE", "")
+    monkeypatch.setenv("SAFE_HARBOR_PKCS11_TOKEN_LABEL", "safe-harbor-token")
+    monkeypatch.setenv("SAFE_HARBOR_PKCS11_PIN", "")
+    with pytest.raises(ProductionCustodyRequired):
+        load_live_custody()
+    with pytest.raises(ProductionCustodyRequired):
+        LiveTreatyService()
+
+    monkeypatch.setenv("SAFE_HARBOR_CUSTODY_PROVIDER", "aws_kms")
+    monkeypatch.delenv("SAFE_HARBOR_AWS_KMS_PLATFORM_KEY", raising=False)
+    monkeypatch.delenv("SAFE_HARBOR_AWS_KMS_NEGOTIATOR_ALPHA_KEY", raising=False)
+    monkeypatch.delenv("SAFE_HARBOR_AWS_KMS_NEGOTIATOR_BETA_KEY", raising=False)
+    monkeypatch.delenv("SAFE_HARBOR_AWS_KMS_WRAP_KEY", raising=False)
+    with pytest.raises(ProductionCustodyRequired):
+        load_live_custody()
+    with pytest.raises(ProductionCustodyRequired):
+        LiveTreatyService()
+
+
 def test_dek_wrap_roundtrip_and_shred():
     provider = SoftwareTestCustodyProvider()
     dek = os.urandom(32)

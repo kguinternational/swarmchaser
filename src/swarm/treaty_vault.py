@@ -204,6 +204,13 @@ class TreatyVault:
                     expires_at REAL NOT NULL,
                     signature_hex TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS rollback_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    wrapped_dek BLOB NOT NULL,
+                    nonce BLOB NOT NULL,
+                    ciphertext BLOB NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
 
@@ -423,6 +430,42 @@ class TreatyVault:
                     payload["signature_hex"],
                 ),
             )
+
+    def save_rollback_state(self, payload: dict[str, Any]) -> None:
+        dek = os.urandom(32)
+        nonce = os.urandom(12)
+        ciphertext = AESGCM(dek).encrypt(nonce, canonical_json(payload), b"rollback-state-v1")
+        wrapped = self.custody.wrap_dek(dek)
+        dek = b"\x00" * 32
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO rollback_state(singleton, wrapped_dek, nonce, ciphertext, updated_at)
+                VALUES (1, ?, ?, ?, ?)
+                ON CONFLICT(singleton) DO UPDATE SET
+                    wrapped_dek=excluded.wrapped_dek,
+                    nonce=excluded.nonce,
+                    ciphertext=excluded.ciphertext,
+                    updated_at=excluded.updated_at
+                """,
+                (wrapped, nonce, ciphertext, time.time()),
+            )
+
+    def load_rollback_state(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT wrapped_dek, nonce, ciphertext FROM rollback_state WHERE singleton=1"
+            ).fetchone()
+        if row is None:
+            return None
+        dek = self.custody.unwrap_dek(bytes(row["wrapped_dek"]))
+        try:
+            plaintext = AESGCM(dek).decrypt(
+                bytes(row["nonce"]), bytes(row["ciphertext"]), b"rollback-state-v1"
+            )
+        finally:
+            dek = b"\x00" * 32
+        return json.loads(plaintext.decode("utf-8"))
 
     def latest_checkpoint(self) -> dict[str, Any] | None:
         with self._lock:
