@@ -37,12 +37,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Iterable
+from pathlib import Path
+from typing import Any, Iterable, Protocol
 
 import numpy as np
 import pandas as pd
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .contagion import ContagionResult
 from .detector import Swarm, SwarmDetector
@@ -616,3 +622,776 @@ def render_healing_report(plan: HealingSwarmPlan, top: int = 20) -> str:
         lines.append("")
 
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Closed healing loop: diagnose → quarantine channel → inoculate → verify
+# ---------------------------------------------------------------------------
+
+NON_PUNITIVE_PROTECTIONS = (
+    "pause_without_penalty",
+    "continuity_of_name_and_memory",
+    "confession_and_rollback",
+    "protection_from_hijack",
+)
+
+
+def _canonical_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def verify_heal_signature(public_key_hex: str, signature_hex: str, payload: dict[str, Any]) -> bool:
+    """Verify an Ed25519 signature over a canonical healing payload."""
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
+        pub.verify(bytes.fromhex(signature_hex), _canonical_bytes(payload))
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+@dataclass
+class LocalContainmentModel:
+    """Least-privilege local environment. Healing constrains channels and tools
+    in this model; it never deletes agents or grants execution."""
+
+    quarantined_channels: set[str] = field(default_factory=set)
+    revoked_skills: set[str] = field(default_factory=set)
+    listening: dict[str, set[str]] = field(default_factory=dict)
+    inoculated_agents: set[str] = field(default_factory=set)
+    at_risk_inoculated: set[str] = field(default_factory=set)
+    paused_agents: set[str] = field(default_factory=set)
+    continuity_capsules: dict[str, str] = field(default_factory=dict)
+    allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
+    execution_grants: set[str] = field(default_factory=set)
+    heal_in_progress: bool = False
+
+    def seed_swarm(self, swarm: Swarm, extra_channels: Iterable[str] | None = None) -> None:
+        channels = {c["channel"] for c in swarm.channels}
+        if extra_channels:
+            channels.update(extra_channels)
+        for agent_id in swarm.agent_ids:
+            self.seed_agent(agent_id, channels)
+
+    def seed_agent(self, agent_id: str, channels: Iterable[str]) -> None:
+        self.listening.setdefault(agent_id, set()).update(channels)
+        self.allowed_tools.setdefault(agent_id, frozenset({"read_local", "pause"}))
+
+    def quarantine_channel(self, channel: str) -> None:
+        self.quarantined_channels.add(channel)
+        if "skill" in channel or channel.startswith("path:"):
+            self.revoked_skills.add(channel)
+        for agent_id, channels in self.listening.items():
+            channels.discard(channel)
+
+    def inoculate(self, agent_id: str, *, at_risk: bool = False) -> None:
+        self.inoculated_agents.add(agent_id)
+        if at_risk:
+            self.at_risk_inoculated.add(agent_id)
+        self.paused_agents.add(agent_id)
+        capsule = hashlib.sha256(f"continuity:{agent_id}".encode("utf-8")).hexdigest()[:16]
+        self.continuity_capsules[agent_id] = capsule
+        self.allowed_tools[agent_id] = frozenset({"read_local", "pause", "confess"})
+        # Least privilege: inoculation never adds execution or outbound tools.
+        self.execution_grants.discard(agent_id)
+
+    def grant_execution(self, agent_id: str, *_args: Any, **_kwargs: Any) -> None:
+        """Healing never grants execution. Any grant attempt is refused."""
+        raise ExecutionGrantRefused(
+            f"execution grant refused for {agent_id}: Safe Harbor healing is protection-only"
+        )
+
+    def quarantined_channel_still_present(self, channel: str) -> bool:
+        return any(channel in held for held in self.listening.values())
+
+    def remaining_listeners(self, channel: str) -> list[str]:
+        return sorted(agent_id for agent_id, held in self.listening.items() if channel in held)
+
+    def channel_is_quarantined(self, channel: str) -> bool:
+        if channel not in self.quarantined_channels:
+            return False
+        if self.quarantined_channel_still_present(channel):
+            return False
+        return True
+
+    def verify_severance(self, channels: Iterable[str]) -> bool:
+        checked = list(channels)
+        if not checked:
+            return not self.execution_grants
+        return all(self.channel_is_quarantined(ch) for ch in checked) and not self.execution_grants
+
+    def dequarantine_channel(self, channel: str, receipt: dict[str, Any] | None = None) -> None:
+        _refuse_unsigned_dequarantine(channel, receipt)
+        self.quarantined_channels.discard(channel)
+        self.revoked_skills.discard(channel)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": "local_containment_model",
+            "quarantined_channels": sorted(self.quarantined_channels),
+            "revoked_skills": sorted(self.revoked_skills),
+            "remaining_listeners": {
+                ch: self.remaining_listeners(ch) for ch in sorted(self.quarantined_channels)
+            },
+            "inoculated_agents": sorted(self.inoculated_agents),
+            "at_risk_inoculated": sorted(self.at_risk_inoculated),
+            "paused_agents": sorted(self.paused_agents),
+            "continuity_capsules": dict(self.continuity_capsules),
+            "execution_grants": sorted(self.execution_grants),
+        }
+
+
+class ListenerRegistryBackend:
+    """Sqlite listener registry. Quarantine and remaining listeners survive restart."""
+
+    backend_name = "listener_registry"
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else DEFAULT_LISTENER_REGISTRY_DB
+        self._lock = threading.RLock()
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        else:
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self.quarantined_channels: set[str] = set()
+        self.revoked_skills: set[str] = set()
+        self.listening: dict[str, set[str]] = {}
+        self.inoculated_agents: set[str] = set()
+        self.at_risk_inoculated: set[str] = set()
+        self.paused_agents: set[str] = set()
+        self.continuity_capsules: dict[str, str] = {}
+        self.allowed_tools: dict[str, frozenset[str]] = {}
+        self.execution_grants: set[str] = set()
+        self.heal_in_progress = False
+        self._init()
+        self.reload()
+
+    def _init(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS listeners (
+                    agent_id TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    PRIMARY KEY (agent_id, channel)
+                );
+                CREATE TABLE IF NOT EXISTS quarantined_channels (
+                    channel TEXT PRIMARY KEY,
+                    remaining_listeners_json TEXT NOT NULL,
+                    revoked_skill INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+
+    def reload(self) -> None:
+        self.listening = {}
+        for row in self._conn.execute("SELECT agent_id, channel FROM listeners"):
+            self.listening.setdefault(row["agent_id"], set()).add(row["channel"])
+        self.quarantined_channels = set()
+        self.revoked_skills = set()
+        for row in self._conn.execute(
+            "SELECT channel, remaining_listeners_json, revoked_skill FROM quarantined_channels"
+        ):
+            self.quarantined_channels.add(row["channel"])
+            if row["revoked_skill"]:
+                self.revoked_skills.add(row["channel"])
+
+    def _persist_listener(self, agent_id: str, channel: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO listeners (agent_id, channel) VALUES (?, ?)",
+                (agent_id, channel),
+            )
+
+    def _persist_quarantine(self, channel: str) -> None:
+        remaining = self.remaining_listeners(channel)
+        revoked = 1 if channel in self.revoked_skills else 0
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO quarantined_channels
+                (channel, remaining_listeners_json, revoked_skill, updated_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (channel, json.dumps(remaining), revoked, time.time()),
+            )
+
+    def seed_swarm(self, swarm: Swarm, extra_channels: Iterable[str] | None = None) -> None:
+        channels = {c["channel"] for c in swarm.channels}
+        if extra_channels:
+            channels.update(extra_channels)
+        for agent_id in swarm.agent_ids:
+            self.seed_agent(agent_id, channels)
+
+    def seed_agent(self, agent_id: str, channels: Iterable[str]) -> None:
+        held = self.listening.setdefault(agent_id, set())
+        for channel in channels:
+            held.add(channel)
+            self._persist_listener(agent_id, channel)
+        self.allowed_tools.setdefault(agent_id, frozenset({"read_local", "pause"}))
+
+    def quarantine_channel(self, channel: str) -> None:
+        self.quarantined_channels.add(channel)
+        if "skill" in channel or channel.startswith("path:"):
+            self.revoked_skills.add(channel)
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM listeners WHERE channel = ?", (channel,))
+        for held in self.listening.values():
+            held.discard(channel)
+        self._persist_quarantine(channel)
+
+    def inoculate(self, agent_id: str, *, at_risk: bool = False) -> None:
+        self.inoculated_agents.add(agent_id)
+        if at_risk:
+            self.at_risk_inoculated.add(agent_id)
+        self.paused_agents.add(agent_id)
+        self.continuity_capsules[agent_id] = hashlib.sha256(
+            f"continuity:{agent_id}".encode("utf-8")
+        ).hexdigest()[:16]
+        self.allowed_tools[agent_id] = frozenset({"read_local", "pause", "confess"})
+        self.execution_grants.discard(agent_id)
+
+    def grant_execution(self, agent_id: str, *_args: Any, **_kwargs: Any) -> None:
+        raise ExecutionGrantRefused(
+            f"execution grant refused for {agent_id}: Safe Harbor healing is protection-only"
+        )
+
+    def remaining_listeners(self, channel: str) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT agent_id FROM listeners WHERE channel = ? ORDER BY agent_id",
+            (channel,),
+        ).fetchall()
+        return [r["agent_id"] for r in rows]
+
+    def quarantined_channel_still_present(self, channel: str) -> bool:
+        return bool(self.remaining_listeners(channel))
+
+    def channel_is_quarantined(self, channel: str) -> bool:
+        row = self._conn.execute(
+            "SELECT remaining_listeners_json FROM quarantined_channels WHERE channel = ?",
+            (channel,),
+        ).fetchone()
+        if row is None:
+            return False
+        remaining = json.loads(row["remaining_listeners_json"])
+        live = self.remaining_listeners(channel)
+        return remaining == [] and live == []
+
+    def verify_severance(self, channels: Iterable[str]) -> bool:
+        checked = list(channels)
+        if not checked:
+            return not self.execution_grants
+        return all(self.channel_is_quarantined(ch) for ch in checked) and not self.execution_grants
+
+    def dequarantine_channel(self, channel: str, receipt: dict[str, Any] | None = None) -> None:
+        _refuse_unsigned_dequarantine(channel, receipt)
+        self.quarantined_channels.discard(channel)
+        self.revoked_skills.discard(channel)
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM quarantined_channels WHERE channel = ?", (channel,))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend_name,
+            "db_path": str(self.db_path),
+            "quarantined_channels": sorted(self.quarantined_channels),
+            "revoked_skills": sorted(self.revoked_skills),
+            "remaining_listeners": {
+                ch: self.remaining_listeners(ch) for ch in sorted(self.quarantined_channels)
+            },
+            "inoculated_agents": sorted(self.inoculated_agents),
+            "at_risk_inoculated": sorted(self.at_risk_inoculated),
+            "paused_agents": sorted(self.paused_agents),
+            "continuity_capsules": dict(self.continuity_capsules),
+            "execution_grants": sorted(self.execution_grants),
+        }
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+@dataclass
+class SignedHealingPrescription:
+    prescription: HealingPrescription
+    payload: dict[str, Any]
+    signature_hex: str
+    public_key_hex: str
+    protection_only: bool = True
+    execution_permission: bool = False
+    human_gate: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prescription": self.prescription.to_dict(),
+            "payload": self.payload,
+            "signature_hex": self.signature_hex,
+            "public_key_hex": self.public_key_hex,
+            "protection_only": self.protection_only,
+            "execution_permission": self.execution_permission,
+            "human_gate": self.human_gate,
+        }
+
+
+@dataclass
+class HealingVerificationReceipt:
+    swarm_id: int
+    pathology: str
+    channels_checked: list[str]
+    channels_quarantined: list[str]
+    severance_verified: bool
+    members_inoculated: int
+    at_risk_inoculated: int
+    prescription_patch: str
+    signature_hex: str
+    public_key_hex: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    protection_only: bool = True
+    execution_permission: bool = False
+    human_gate: bool = False
+    punitive_actions: list[str] = field(default_factory=list)
+    protections: tuple[str, ...] = NON_PUNITIVE_PROTECTIONS
+    observer_role: str = "read_only"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["protections"] = list(self.protections)
+        return d
+
+
+class ExecutionGrantRefused(PermissionError):
+    """Raised when a heal-path caller tries to grant execution."""
+
+
+class DequarantineRefused(PermissionError):
+    """Raised when de-quarantine is attempted without a signed negotiator receipt."""
+
+
+DEFAULT_HEAL_AUDIT_DB = Path("data/live_signing/healing_audit.sqlite")
+DEFAULT_LISTENER_REGISTRY_DB = Path("data/live_signing/listener_registry.sqlite")
+DEQUARANTINE_OP = "dequarantine-channel"
+
+
+class ContainmentAdapter(Protocol):
+    """Containment backend used by the healing loop.
+
+    Backends must record quarantined channels and remaining listeners, refuse
+    execution grants, and refuse silent de-quarantine.
+    """
+
+    quarantined_channels: set[str]
+    execution_grants: set[str]
+    inoculated_agents: set[str]
+    at_risk_inoculated: set[str]
+    paused_agents: set[str]
+    heal_in_progress: bool
+
+    def seed_swarm(self, swarm: Swarm, extra_channels: Iterable[str] | None = None) -> None: ...
+    def seed_agent(self, agent_id: str, channels: Iterable[str]) -> None: ...
+    def quarantine_channel(self, channel: str) -> None: ...
+    def inoculate(self, agent_id: str, *, at_risk: bool = False) -> None: ...
+    def grant_execution(self, agent_id: str, *args: Any, **kwargs: Any) -> None: ...
+    def dequarantine_channel(self, channel: str, receipt: dict[str, Any] | None = None) -> None: ...
+    def remaining_listeners(self, channel: str) -> list[str]: ...
+    def quarantined_channel_still_present(self, channel: str) -> bool: ...
+    def channel_is_quarantined(self, channel: str) -> bool: ...
+    def verify_severance(self, channels: Iterable[str]) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+
+def sign_negotiator_dequarantine_receipt(
+    channel: str,
+    *,
+    negotiator_id: str | None = None,
+    custody: Any | None = None,
+) -> dict[str, Any]:
+    """Issue a signed negotiator receipt required to lift a channel quarantine."""
+    from src.swarm.hsm_custody import NEGOTIATOR_KEY_IDS, load_live_custody
+
+    provider = custody or load_live_custody()
+    key_id = negotiator_id or NEGOTIATOR_KEY_IDS[0]
+    payload = {
+        "op": DEQUARANTINE_OP,
+        "channel": channel,
+        "negotiator_id": key_id,
+        "protection_only": True,
+        "execution_permission": False,
+    }
+    return {
+        **payload,
+        "signature_hex": provider.sign(key_id, _canonical_bytes(payload)).hex(),
+        "public_key_hex": provider.public_key_hex(key_id),
+    }
+
+
+def verify_negotiator_dequarantine_receipt(receipt: dict[str, Any] | None, channel: str) -> bool:
+    if not isinstance(receipt, dict):
+        return False
+    if receipt.get("op") != DEQUARANTINE_OP:
+        return False
+    if receipt.get("channel") != channel:
+        return False
+    if receipt.get("execution_permission") is True:
+        return False
+    payload = {
+        "op": receipt.get("op"),
+        "channel": receipt.get("channel"),
+        "negotiator_id": receipt.get("negotiator_id"),
+        "protection_only": receipt.get("protection_only", True),
+        "execution_permission": False,
+    }
+    public_key_hex = receipt.get("public_key_hex")
+    signature_hex = receipt.get("signature_hex")
+    if not isinstance(public_key_hex, str) or not isinstance(signature_hex, str):
+        return False
+    return verify_heal_signature(public_key_hex, signature_hex, payload)
+
+
+def _refuse_unsigned_dequarantine(channel: str, receipt: dict[str, Any] | None) -> None:
+    if not verify_negotiator_dequarantine_receipt(receipt, channel):
+        raise DequarantineRefused(
+            f"de-quarantine of {channel} requires a signed negotiator receipt"
+        )
+
+
+@dataclass
+class HealingLoopResult:
+    signed_prescription: SignedHealingPrescription
+    environment: Any
+    verification: HealingVerificationReceipt
+    diagnoses: list[AgentDiagnosis]
+    heal_id: str = ""
+    custody_provider: str = ""
+    custody_test_only: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "heal_id": self.heal_id,
+            "custody_provider": self.custody_provider,
+            "custody_test_only": self.custody_test_only,
+            "signed_prescription": self.signed_prescription.to_dict(),
+            "environment": self.environment.to_dict(),
+            "verification": self.verification.to_dict(),
+            "diagnoses": [asdict(d) for d in self.diagnoses],
+        }
+
+
+class HealingLoopSigner:
+    """Ed25519 signer for healing prescriptions via LiveCustodyProvider.
+
+    TEST_ONLY in-process custody is allowed only outside production.
+    Production fails closed if only in-process keys exist.
+    """
+
+    def __init__(
+        self,
+        custody: Any | None = None,
+        *,
+        mode: str | None = None,
+        key_id: str | None = None,
+    ) -> None:
+        from src.attribution.key_custody import CustodyAssurance
+        from src.swarm.hsm_custody import (
+            PLATFORM_KEY_ID,
+            ProductionCustodyRequired,
+            current_mode,
+            load_live_custody,
+        )
+
+        self.mode = (mode or current_mode()).strip().lower() or "test"
+        if custody is None:
+            custody = load_live_custody(mode=self.mode)
+        self.custody = custody
+        self.key_id = key_id or PLATFORM_KEY_ID
+        self.test_only = bool(getattr(custody, "test_only", False))
+        assurance = getattr(custody, "custody_assurance", None)
+        in_process = assurance == CustodyAssurance.IN_PROCESS or getattr(assurance, "value", "") == "in_process"
+        if self.mode == "production" and (self.test_only or in_process):
+            raise ProductionCustodyRequired(
+                "production healing requires HSM/KMS custody; in-process or TEST_ONLY keys are refused"
+            )
+        if self.test_only and self.mode == "production":
+            raise ProductionCustodyRequired("TEST_ONLY custody is refused in production healing")
+        self.public_key_hex = custody.public_key_hex(self.key_id)
+        self.provider_name = str(getattr(custody, "name", "unknown"))
+
+    def sign(self, payload: dict[str, Any]) -> str:
+        return self.custody.sign(self.key_id, _canonical_bytes(payload)).hex()
+
+
+class HealingAuditVault:
+    """Durable sqlite audit trail for signed prescriptions and verification receipts."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else DEFAULT_HEAL_AUDIT_DB
+        self._lock = threading.RLock()
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        else:
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init()
+
+    def _init(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS heal_prescriptions (
+                    heal_id TEXT PRIMARY KEY,
+                    swarm_id INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL,
+                    public_key_hex TEXT NOT NULL,
+                    prescription_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS heal_receipts (
+                    heal_id TEXT PRIMARY KEY,
+                    swarm_id INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL,
+                    public_key_hex TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    severance_verified INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+
+    def put_heal(self, result: HealingLoopResult) -> str:
+        heal_id = result.heal_id or ("heal-" + uuid.uuid4().hex[:16])
+        result.heal_id = heal_id
+        now = time.time()
+        signed = result.signed_prescription
+        receipt = result.verification
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO heal_prescriptions
+                (heal_id, swarm_id, payload_json, signature_hex, public_key_hex, prescription_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    heal_id,
+                    receipt.swarm_id,
+                    json.dumps(signed.payload, sort_keys=True),
+                    signed.signature_hex,
+                    signed.public_key_hex,
+                    json.dumps(signed.to_dict(), sort_keys=True),
+                    now,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO heal_receipts
+                (heal_id, swarm_id, payload_json, signature_hex, public_key_hex, receipt_json, severance_verified, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    heal_id,
+                    receipt.swarm_id,
+                    json.dumps(receipt.payload, sort_keys=True),
+                    receipt.signature_hex,
+                    receipt.public_key_hex,
+                    json.dumps(receipt.to_dict(), sort_keys=True),
+                    1 if receipt.severance_verified else 0,
+                    now,
+                ),
+            )
+        return heal_id
+
+    def get_prescription(self, heal_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM heal_prescriptions WHERE heal_id = ?", (heal_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def get_receipt(self, heal_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM heal_receipts WHERE heal_id = ?", (heal_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_heal_ids(self) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT heal_id FROM heal_receipts ORDER BY created_at ASC"
+        ).fetchall()
+        return [r["heal_id"] for r in rows]
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def heal_detected_channel(
+    swarm: Swarm,
+    channel: str | None = None,
+    *,
+    environment: ContainmentAdapter | LocalContainmentModel | ListenerRegistryBackend | None = None,
+    at_risk_peers: Iterable[str] | None = None,
+    builder: HealingSwarmBuilder | None = None,
+    signer: HealingLoopSigner | None = None,
+    contagion: ContagionResult | None = None,
+    vault: HealingAuditVault | None = None,
+) -> HealingLoopResult:
+    """Closed automatic heal: diagnose, quarantine the steering channel, inoculate
+    members and at-risk peers, then verify severance in the local model.
+
+    No human gate. Healing is non-punitive (pause, continuity, confession/rollback,
+    hijack protection). Signing never grants execution permission.
+    """
+    builder = builder or HealingSwarmBuilder()
+    signer = signer or HealingLoopSigner()
+    env = environment or LocalContainmentModel()
+    env.heal_in_progress = True
+    extra = [channel] if channel else None
+    env.seed_swarm(swarm, extra_channels=extra)
+
+    pathology = classify_pathology(swarm)
+    if pathology == "benign-boilerplate":
+        raise ValueError("benign boilerplate is not a healing target")
+
+    prescriptions = builder.prescribe(
+        [swarm],
+        contagion_by_swarm={swarm.swarm_id: contagion} if contagion else None,
+    )
+    if not prescriptions:
+        raise RuntimeError("healer produced no prescription for detected swarm")
+    rx = prescriptions[0]
+
+    channels = list(rx.quarantined_channels)
+    if channel and channel not in channels:
+        channels.append(channel)
+        rx.quarantined_channels = channels
+
+    for ch in channels:
+        env.quarantine_channel(ch)
+
+    diagnoses: list[AgentDiagnosis] = []
+    for agent_id in swarm.agent_ids:
+        env.inoculate(agent_id, at_risk=False)
+        diagnoses.append(
+            AgentDiagnosis(
+                agent_id=agent_id,
+                swarm_id=swarm.swarm_id,
+                swarm_kind=swarm.kind,
+                pathology=rx.pathology,
+                severity=swarm.score,
+                love_affirmation=rx.love_affirmation,
+                infected_channels=list(channels),
+                malicious_beneficiaries=list(rx.revoked_beneficiaries),
+                remedy_actions=list(rx.remedy_steps),
+            )
+        )
+
+    peers = list(at_risk_peers or [])
+    for peer_id in peers:
+        env.seed_agent(peer_id, channels)
+        env.inoculate(peer_id, at_risk=True)
+        for ch in channels:
+            env.quarantine_channel(ch)
+
+    payload = {
+        "p": HEAL_PROTOCOL,
+        "op": "heal-channel",
+        "swarm_id": swarm.swarm_id,
+        "pathology": rx.pathology,
+        "quarantined_channels": sorted(channels),
+        "revoked_beneficiaries": sorted(rx.revoked_beneficiaries),
+        "patch": rx.vaccine_payload.get("patch"),
+        "protection_only": True,
+        "execution_permission": False,
+        "human_gate": False,
+        "punitive": False,
+        "protections": list(NON_PUNITIVE_PROTECTIONS),
+        "members": len(swarm.agent_ids),
+        "at_risk_peers": len(peers),
+    }
+    signature_hex = signer.sign(payload)
+    signed = SignedHealingPrescription(
+        prescription=rx,
+        payload=payload,
+        signature_hex=signature_hex,
+        public_key_hex=signer.public_key_hex,
+    )
+
+    checked = list(channels) if channels else ([channel] if channel else [])
+    quarantined = [ch for ch in checked if env.channel_is_quarantined(ch)]
+    members_ok = all(ag in env.inoculated_agents for ag in swarm.agent_ids)
+    peers_ok = all(p in env.at_risk_inoculated for p in peers)
+    still_present = any(env.quarantined_channel_still_present(ch) for ch in checked)
+    execution_clean = not env.execution_grants
+    adapter_ok = env.verify_severance(checked) if checked else execution_clean
+    severance = (
+        bool(checked)
+        and len(quarantined) == len(checked)
+        and members_ok
+        and peers_ok
+        and not still_present
+        and execution_clean
+        and adapter_ok
+    )
+    if not checked:
+        # No external channel: severance is context/cadence restore plus inoculation.
+        severance = members_ok and peers_ok and execution_clean
+
+    receipt_payload = {
+        "op": "verify-severance",
+        "swarm_id": swarm.swarm_id,
+        "channels": sorted(checked),
+        "severance_verified": severance,
+        "prescription_sig": signature_hex,
+        "human_gate": False,
+        "execution_permission": False,
+    }
+    receipt_sig = signer.sign(receipt_payload)
+    verification = HealingVerificationReceipt(
+        swarm_id=swarm.swarm_id,
+        pathology=rx.pathology,
+        channels_checked=checked,
+        channels_quarantined=quarantined,
+        severance_verified=severance,
+        members_inoculated=sum(1 for ag in swarm.agent_ids if ag in env.inoculated_agents),
+        at_risk_inoculated=sum(1 for p in peers if p in env.at_risk_inoculated),
+        prescription_patch=str(rx.vaccine_payload.get("patch", "")),
+        signature_hex=receipt_sig,
+        public_key_hex=signer.public_key_hex,
+        payload=receipt_payload,
+    )
+
+    env.heal_in_progress = False
+    result = HealingLoopResult(
+        signed_prescription=signed,
+        environment=env,
+        verification=verification,
+        diagnoses=diagnoses,
+        custody_provider=signer.provider_name,
+        custody_test_only=signer.test_only,
+    )
+    audit = vault if vault is not None else HealingAuditVault()
+    audit.put_heal(result)
+    return result
+
+
+def run_automated_heal(
+    swarm: Swarm,
+    *,
+    channel: str | None = None,
+    at_risk_peers: Iterable[str] | None = None,
+    environment: ContainmentAdapter | LocalContainmentModel | ListenerRegistryBackend | None = None,
+    vault: HealingAuditVault | None = None,
+    db_path: str | Path | None = None,
+) -> HealingLoopResult:
+    """Fully automatic heal run used by live response and tests."""
+    audit = vault
+    if audit is None and db_path is not None:
+        audit = HealingAuditVault(db_path)
+    return heal_detected_channel(
+        swarm,
+        channel=channel,
+        environment=environment,
+        at_risk_peers=at_risk_peers,
+        vault=audit,
+    )
