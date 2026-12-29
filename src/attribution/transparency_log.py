@@ -161,6 +161,10 @@ class TransparencyLog:
     def root_hex(self) -> str:
         return merkle_root(self._leaf_hashes).hex()
 
+    def checkpoint(self) -> dict[str, Any]:
+        """Current log head: tree size plus Merkle root."""
+        return {"tree_size": self.tree_size, "root_hex": self.root_hex()}
+
     def append(self, entry: dict[str, Any]) -> InclusionProof:
         stored = dict(entry)
         stored["log_index"] = len(self._entries)

@@ -332,6 +332,35 @@ class GapDetector:
         self.verifier = verifier
         self._ranges: list[ObligatedRange] = []
         self._lab_custody: dict[str, tuple[str, bool]] = {}
+        self.last_operational_alerts: list[Any] = []
+
+    def evaluate_operational_alerts(
+        self,
+        *,
+        signing_paths: dict[str, Any] | None = None,
+        well_known: dict[str, Any] | None = None,
+        expected_platform_pubkey_hex: str | None = None,
+        transparency_log: Any = None,
+        expected_log_head: dict[str, Any] | None = None,
+    ) -> Any:
+        """
+        Raise operational alerts for custody bypass, trust-root pin drift,
+        and transparency-log head divergence.
+
+        HARDWARE_BACKED claims stay labelled unverified. Real HSM/Rekor
+        checks remain blocked without credentials.
+        """
+        from .operational_alerts import collect_operational_alerts
+
+        report = collect_operational_alerts(
+            signing_paths=signing_paths,
+            well_known=well_known,
+            expected_platform_pubkey_hex=expected_platform_pubkey_hex,
+            transparency_log=transparency_log,
+            expected_log_head=expected_log_head,
+        )
+        self.last_operational_alerts = list(report.alerts)
+        return report
 
     def register_lab_custody(
         self,

@@ -32,6 +32,13 @@ from .transparency_log import (
     InclusionProof,
     verify_inclusion_proof,
 )
+from .operational_alerts import (
+    OperationalAlert,
+    OperationalAlertKind,
+    OperationalAlertReport,
+    collect_operational_alerts,
+    signing_path_bypasses_live_custody,
+)
 from .composability_detector import (
     ComposabilityDetector,
     DecompositionAttack,
@@ -98,6 +105,11 @@ __all__ = [
     "TransparencyLog",
     "InclusionProof",
     "verify_inclusion_proof",
+    "OperationalAlert",
+    "OperationalAlertKind",
+    "OperationalAlertReport",
+    "collect_operational_alerts",
+    "signing_path_bypasses_live_custody",
     # Gap-based detection (non-cooperative case)
     "GapDetector",
     "GapReport",

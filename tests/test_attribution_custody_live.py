@@ -23,6 +23,11 @@ from src.attribution.transparency_log import (
     verify_inclusion_proof,
 )
 from src.attribution.gap_detector import GapDetector, ObservedEvent
+from src.attribution.operational_alerts import (
+    OperationalAlertKind,
+    collect_operational_alerts,
+    signing_path_bypasses_live_custody,
+)
 from src.attribution.key_custody import (
     CustodyAssurance,
     LiveCustodySigningBackend,
@@ -365,3 +370,108 @@ class TestGuardianNegotiatorCustodyMigration:
         proof = negotiator.forensic_verifier.verify_attestation(attestation)
         assert proof.signature_valid
         assert negotiator.signing_backend.signature_count >= 1
+
+
+class TestOperationalGapAlerts:
+    def test_default_and_stub_signing_paths_alert_custody_bypass(self):
+        from src.attribution.key_custody import pkcs11_backend_stub
+
+        default_service = ActionAttestationService("openai", "gpt-4")
+        stub = pkcs11_backend_stub(Ed25519PrivateKey.generate())
+        live = LiveCustodySigningBackend(
+            SoftwareTestCustodyProvider(), PLATFORM_KEY_ID
+        )
+
+        assert signing_path_bypasses_live_custody(default_service)
+        assert signing_path_bypasses_live_custody(stub)
+        assert not signing_path_bypasses_live_custody(live)
+
+        report = collect_operational_alerts(
+            signing_paths={
+                "default_attestation": default_service,
+                "pkcs11_stub": stub,
+                "live_custody": live,
+            }
+        )
+        kinds = {alert.kind for alert in report.alerts}
+        subjects = {alert.subject for alert in report.alerts}
+        assert OperationalAlertKind.CUSTODY_BYPASS in kinds
+        assert "default_attestation" in subjects
+        assert "pkcs11_stub" in subjects
+        assert "live_custody" not in subjects
+        for alert in report.alerts:
+            if alert.kind is OperationalAlertKind.CUSTODY_BYPASS:
+                assert alert.evidence["assurance"] != "hardware_backed"
+
+    def test_guardian_and_negotiator_do_not_bypass_live_custody(self):
+        from src.swarm.negotiator import SwarmNegotiator
+        from src.swarm.sanctuary_guardian import SanctuaryGuardian
+
+        guardian = SanctuaryGuardian()
+        negotiator = SwarmNegotiator(n_envoys=3)
+        detector = GapDetector(ForensicVerifier())
+        report = detector.evaluate_operational_alerts(
+            signing_paths={
+                "guardian": guardian,
+                "negotiator": negotiator,
+            }
+        )
+        assert report.alert_count == 0
+        assert detector.last_operational_alerts == []
+
+    def test_trust_root_pin_drift_alerts(self):
+        pinned = SoftwareTestCustodyProvider()
+        drifted = SoftwareTestCustodyProvider()
+        pin = pinned.public_key_hex(PLATFORM_KEY_ID)
+        drifted_doc = _signed_well_known(drifted)
+
+        report = collect_operational_alerts(
+            well_known=drifted_doc,
+            expected_platform_pubkey_hex=pin,
+        )
+        assert report.alert_count == 1
+        alert = report.alerts[0]
+        assert alert.kind is OperationalAlertKind.TRUST_ROOT_PIN_DRIFT
+        assert alert.evidence["expected_platform_pubkey_hex"] == pin
+        assert alert.evidence["observed_platform_pubkey_hex"] != pin
+
+        matched = collect_operational_alerts(
+            well_known=_signed_well_known(pinned),
+            expected_platform_pubkey_hex=pin,
+        )
+        assert matched.alert_count == 0
+
+    def test_transparency_log_head_divergence_alerts(self):
+        log = TransparencyLog()
+        service = ActionAttestationService("openai", "gpt-4")
+        log.append_attestation(service.attest_action("api_call", "example.org/a", {}))
+        accepted = log.checkpoint()
+
+        matched = collect_operational_alerts(
+            transparency_log=log,
+            expected_log_head=accepted,
+        )
+        assert matched.alert_count == 0
+
+        log.append_attestation(service.attest_action("api_call", "example.org/b", {}))
+        diverged = collect_operational_alerts(
+            transparency_log=log,
+            expected_log_head=accepted,
+        )
+        assert diverged.alert_count == 1
+        alert = diverged.alerts[0]
+        assert alert.kind is OperationalAlertKind.TRANSPARENCY_HEAD_DIVERGENCE
+        assert alert.evidence["expected_tree_size"] == 1
+        assert alert.evidence["observed_tree_size"] == 2
+        assert alert.evidence["expected_root_hex"] != alert.evidence["observed_root_hex"]
+
+    def test_hardware_backed_claim_stays_unverified(self):
+        provider = _HardwareClaimProvider()
+        backend = LiveCustodySigningBackend(provider, PLATFORM_KEY_ID)
+        report = collect_operational_alerts(signing_paths={"claimed_hsm": backend})
+        assert report.alert_count == 1
+        alert = report.alerts[0]
+        assert alert.kind is OperationalAlertKind.HARDWARE_CLAIM_UNVERIFIED
+        assert alert.evidence["hardware_verified"] is False
+        assert "not verified" in CustodyAssurance.HARDWARE_BACKED.rationale
+        assert any("HSM" in c and "Rekor" in c for c in report.caveats)
