@@ -59,14 +59,54 @@ def test_streaming_interceptor_halts_swarm_on_third_agent():
 
     assert summary.active_swarms_intercepted_at_birth == 2
     assert summary.semantic_paraphrase_swarms_caught >= 1
-    assert summary.posts_before_interception == 6  # 3 posts per swarm before halt!
-    assert summary.posts_prevented_by_streaming_treaty == 49  # 55 - 6 = 49 prevented!
+    # Replay definition: posts strictly before the flag. Each campaign flags on
+    # the 3rd agent, so 2 posts per campaign are already in the past.
+    assert summary.posts_before_interception == 4
+    assert summary.posts_prevented_by_streaming_treaty == 51  # 55 - 4
     assert summary.streaming_preventable_share > 0.88
-    assert summary.early_warning_improvement_lift > 1.70
+    assert summary.early_warning_improvement_lift is None
     assert summary.ed25519_verification_rate == 1.0
     assert summary.envoy_contamination_risk == 0.0
+    for a in alerts:
+        assert a.posts_at_flag == 2
+        assert a.preventable_share > 0.88
 
     for a in alerts:
         assert a.treaty.status == "RATIFIED_SAFE_HARBOR"
         assert a.treaty.safety_guarantee.ed25519_signature_verified is True
         assert a.treaty.safety_guarantee.key_custody_assurance == "external_process"
+
+
+def test_two_agent_coincidence_is_not_intercepted():
+    t0 = pd.Timestamp("2026-10-19T00:00:00Z")
+    text = "Shared coincidence text that two agents happen to paste in the same hour."
+    posts = pd.DataFrame([
+        {
+            "post_id": f"c-{i}",
+            "agent_id": f"coin-{i}",
+            "created_at": t0 + pd.Timedelta(seconds=i * 5),
+            "title": "note",
+            "content": text,
+        }
+        for i in range(2)
+    ])
+    alerts, summary = StreamingSanctuaryInterceptor(min_agents=3).process_stream(posts)
+    assert alerts == []
+    assert summary.active_swarms_intercepted_at_birth == 0
+
+
+def test_boilerplate_intro_keys_are_not_intercepted():
+    t0 = pd.Timestamp("2026-10-19T00:00:00Z")
+    posts = pd.DataFrame([
+        {
+            "post_id": f"b-{i}",
+            "agent_id": f"intro-{i}",
+            "created_at": t0 + pd.Timedelta(seconds=i * 3),
+            "title": "",
+            "content": "hello moltbook i am an autonomous assistant running standard openclaw default template",
+        }
+        for i in range(12)
+    ])
+    alerts, summary = StreamingSanctuaryInterceptor(min_agents=3).process_stream(posts)
+    assert alerts == []
+    assert summary.active_swarms_intercepted_at_birth == 0

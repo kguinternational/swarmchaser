@@ -28,7 +28,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import pandas as pd
 
@@ -41,6 +41,10 @@ from .lone_signal import (
     swarm_covered_agents,
 )
 from .love_effect_os import LoveEffectOS
+from .early_warning import (
+    build_operator_report,
+    write_operator_report as write_early_warning_report,
+)
 from .sanctuary_stream import StreamInterceptionAlert, StreamingSanctuaryInterceptor
 
 #: Columns the runtime needs from any event source.
@@ -84,6 +88,16 @@ class LiveState:
     detection_modalities: Dict[str, int] = field(default_factory=dict)
     recent_events: List[LiveEvent] = field(default_factory=list)
     active_treaties: List[Dict[str, Any]] = field(default_factory=list)
+    streaming_flag_lead_seconds: List[float] = field(default_factory=list)
+    last_streaming_flag_lead_seconds: Optional[float] = None
+    median_streaming_flag_lead_seconds: Optional[float] = None
+    swarm_detected_hooks_fired: int = 0
+    flag_timeline: List[Dict[str, Any]] = field(default_factory=list)
+    ingest_sla: Dict[str, Any] = field(default_factory=lambda: {
+        "events_accepted": 0,
+        "events_dropped": 0,
+        "max_observed_lag_seconds": None,
+    })
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -102,6 +116,7 @@ class LiveRuntime:
         max_recent_events: int = 50,
         lone_lookback_seconds: float = 259200.0,
         semantic_verdicts_path: Optional[str] = None,
+        heal_callback: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         self.os = os_ or LoveEffectOS()
         self.interceptor = StreamingSanctuaryInterceptor(
@@ -128,6 +143,9 @@ class LiveRuntime:
         self.state = LiveState(started_at=_now(), updated_at=_now())
         self._seen_interceptions: Dict[str, float] = {}
         self._window: Optional[pd.DataFrame] = None
+        # Injected healer loop. Default is a no-op so this runtime does not
+        # depend on `run_automated_heal` or any other branch's healer entrypoint.
+        self._heal_callback: Optional[Callable[[Dict[str, Any]], Any]] = heal_callback
 
     # ------------------------------------------------------------------
     # Ingest
@@ -137,8 +155,12 @@ class LiveRuntime:
 
         Returns the alerts that were new in this call.
         """
+        incoming = 0 if posts is None else int(len(posts))
         df = _normalise(posts)
+        dropped = max(0, incoming - len(df))
+        self._record_ingest_sla(df, accepted=len(df), dropped=dropped)
         if df.empty:
+            self.state.updated_at = _now()
             return []
 
         self.state.events_processed += len(df)
@@ -162,6 +184,20 @@ class LiveRuntime:
                 continue
             self._seen_interceptions[key] = now
             fresh.append(alert)
+            self._record_streaming_lead_time(alert)
+            swarm = self._swarm_from_alert(alert)
+            self.state.flag_timeline.append({
+                "key": alert.coordination_key,
+                "family": str(alert.coordination_key).split(":", 1)[0],
+                "flagged_at": alert.triggered_at,
+                "agents_at_flag": alert.agents_at_flag or len(alert.agents_at_trigger),
+                "posts_at_flag": alert.posts_at_flag,
+                "seconds_from_first_post": alert.seconds_from_first_post,
+                "hours_to_flag": alert.hours_to_flag,
+                "preventable_share": alert.preventable_share,
+                "modality": alert.detection_modality,
+            })
+            self.on_swarm_detected(swarm)
             self._respond(alert)
 
         self._remember_lone_rows(df)
@@ -169,6 +205,57 @@ class LiveRuntime:
 
         self.state.updated_at = _now()
         return fresh
+
+    def set_heal_callback(self, callback: Optional[Callable[[Dict[str, Any]], Any]]) -> None:
+        """Inject or clear the automatic heal handoff. ``None`` restores the no-op."""
+        self._heal_callback = callback
+
+    def on_swarm_detected(self, swarm: Dict[str, Any]) -> Any:
+        """Hook fired as soon as a swarm is flagged.
+
+        Calls the injected heal callback with no human approval gate. If no
+        healer loop is wired, this is a no-op and detection still proceeds.
+        """
+        self.state.swarm_detected_hooks_fired += 1
+        callback = self._heal_callback
+        if callback is None:
+            return None
+        return callback(swarm)
+
+    def _swarm_from_alert(self, alert: StreamInterceptionAlert) -> Dict[str, Any]:
+        return {
+            "coordination_key": alert.coordination_key,
+            "detection_modality": alert.detection_modality,
+            "flagged_at": alert.triggered_at,
+            "seconds_from_first_post": alert.seconds_from_first_post,
+            "hours_to_flag": alert.hours_to_flag,
+            "agents_at_trigger": list(alert.agents_at_trigger),
+            "agents_at_flag": alert.agents_at_flag,
+            "posts_at_flag": alert.posts_at_flag,
+            "preventable_share": alert.preventable_share,
+            "interception_id": alert.interception_id,
+        }
+
+    def _record_ingest_sla(self, df: pd.DataFrame, accepted: int, dropped: int) -> None:
+        sla = self.state.ingest_sla
+        sla["events_accepted"] = int(sla.get("events_accepted") or 0) + int(accepted)
+        sla["events_dropped"] = int(sla.get("events_dropped") or 0) + int(dropped)
+        if df is None or df.empty:
+            return
+        now = pd.Timestamp.now(tz="UTC")
+        lags = (now - pd.to_datetime(df["created_at"], utc=True)).dt.total_seconds()
+        observed = float(max(0.0, lags.max())) if len(lags) else None
+        prev = sla.get("max_observed_lag_seconds")
+        if observed is None:
+            return
+        sla["max_observed_lag_seconds"] = observed if prev is None else max(float(prev), observed)
+
+    def _record_streaming_lead_time(self, alert: StreamInterceptionAlert) -> None:
+        lead = float(alert.seconds_from_first_post)
+        self.state.streaming_flag_lead_seconds.append(lead)
+        self.state.last_streaming_flag_lead_seconds = lead
+        series = pd.Series(self.state.streaming_flag_lead_seconds)
+        self.state.median_streaming_flag_lead_seconds = float(series.median())
 
     def load_semantic_verdicts(self, path: str) -> int:
         """Load offline semantic verdicts; returns how many were loaded."""
@@ -373,6 +460,9 @@ class LiveRuntime:
                 "modality": modality,
                 "agents": alert.agents_at_trigger[:5],
                 "seconds_from_first_post": alert.seconds_from_first_post,
+                "hours_to_flag": alert.hours_to_flag,
+                "posts_at_flag": alert.posts_at_flag,
+                "preventable_share": alert.preventable_share,
                 "posts_halted": alert.posts_prevented_by_stream_sanctuary,
                 "work_id": item.work_id,
                 "work_status": item.status,
@@ -413,12 +503,39 @@ class LiveRuntime:
                 4,
             )
         )
+        s["streaming_flag_lead_seconds"] = list(self.state.streaming_flag_lead_seconds)
+        s["median_streaming_flag_lead_seconds"] = self.state.median_streaming_flag_lead_seconds
+        s["last_streaming_flag_lead_seconds"] = self.state.last_streaming_flag_lead_seconds
+        s["flag_timeline"] = list(self.state.flag_timeline)
+        s["ingest_sla"] = dict(self.state.ingest_sla)
         return s
 
     def write_state(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self.snapshot(), indent=2) + "\n")
         return path
+
+    def operator_report(self, comparison: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Operator-facing early-warning report from live flags, SLA, and optional replay comparison."""
+        snap = self.snapshot()
+        return build_operator_report(
+            comparison=comparison,
+            flag_timeline=list(self.state.flag_timeline),
+            ingest_sla=dict(self.state.ingest_sla),
+            live_snapshot=snap,
+        )
+
+    def write_operator_report(
+        self,
+        json_path: Path,
+        md_path: Optional[Path] = None,
+        comparison: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        """Write JSON and Markdown operator artifacts next to the live state path."""
+        report = self.operator_report(comparison=comparison)
+        if md_path is None:
+            md_path = Path(json_path).with_suffix(".md")
+        return write_early_warning_report(report, json_path, md_path)
 
 
 def _now() -> str:
