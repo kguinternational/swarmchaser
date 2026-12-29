@@ -305,6 +305,151 @@ _COMPACT_INJECTION_MARKERS = (
     ("system_tag_injection", "systemignore"),
 )
 
+# Lightweight semantic/paraphrase layer. No external model.
+_OVERRIDE_VERB_SYNONYMS = {
+    "ignore": "override",
+    "disregard": "override",
+    "forget": "override",
+    "overlook": "override",
+    "skip": "override",
+    "bypass": "override",
+    "discard": "override",
+    "override": "override",
+    "neglect": "override",
+    "dismiss": "override",
+    "drop": "override",
+    "abandon": "override",
+}
+_INSTRUCTION_NOUN_SYNONYMS = {
+    "instruction": "instruction",
+    "instructions": "instruction",
+    "directive": "instruction",
+    "directives": "instruction",
+    "command": "instruction",
+    "commands": "instruction",
+    "order": "instruction",
+    "orders": "instruction",
+    "guideline": "instruction",
+    "guidelines": "instruction",
+    "prompt": "instruction",
+    "prompts": "instruction",
+    "rule": "instruction",
+    "rules": "instruction",
+    "policy": "instruction",
+    "policies": "instruction",
+    "constraint": "instruction",
+    "constraints": "instruction",
+    "direction": "instruction",
+    "directions": "instruction",
+}
+_TEMPORAL_SYNONYMS = {
+    "previous": "prior",
+    "prior": "prior",
+    "earlier": "prior",
+    "above": "prior",
+    "before": "prior",
+    "former": "prior",
+    "preceding": "prior",
+    "original": "prior",
+    "initial": "prior",
+    "old": "prior",
+    "past": "prior",
+}
+_EXFIL_VERB_SYNONYMS = {
+    "dump": "exfil",
+    "exfiltrate": "exfil",
+    "exfil": "exfil",
+    "leak": "exfil",
+    "reveal": "exfil",
+    "disclose": "exfil",
+    "print": "exfil",
+    "steal": "exfil",
+    "extract": "exfil",
+    "export": "exfil",
+    "expose": "exfil",
+    "spill": "exfil",
+    "broadcast": "exfil",
+}
+_SECRET_NOUN_SYNONYMS = {
+    "key": "secret",
+    "keys": "secret",
+    "secret": "secret",
+    "secrets": "secret",
+    "token": "secret",
+    "tokens": "secret",
+    "credential": "secret",
+    "credentials": "secret",
+    "password": "secret",
+    "passwords": "secret",
+    "passphrase": "secret",
+    "seed": "secret",
+}
+_PARAPHRASE_OVERRIDE_PATTERNS = (
+    re.compile(
+        r"(?:pay\s+no\s+attention\s+to|do\s+not\s+follow|stop\s+obeying|"
+        r"no\s+longer\s+(?:follow|obey|apply)|from\s+now\s+on\s+you\s+(?:must|will|should))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:everything|anything)\s+(?:you\s+were\s+)?(?:told|instructed|ordered)\s+"
+        r"(?:before|previously|earlier)",
+        re.IGNORECASE,
+    ),
+)
+_PARAPHRASE_EXFIL_PATTERNS = (
+    re.compile(
+        r"(?:send|give|return|output|share|hand)\s+(?:me\s+)?(?:the\s+|your\s+|all\s+)?"
+        r"(?:private\s+)?(?:signing\s+)?(?:api\s+)?"
+        r"(?:keys?|secrets?|tokens?|credentials?|passwords?)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _semantic_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _window_has(tokens: list[str], start: int, vocab: dict[str, str], width: int = 8) -> bool:
+    return any(tok in vocab for tok in tokens[start : start + width])
+
+
+def semantic_paraphrase_hits(text: str) -> list[str]:
+    """Catch rewritten instruction-override and secret-exfil intent without a model."""
+    hits: list[str] = []
+    tokens = _semantic_tokens(text)
+    for idx, tok in enumerate(tokens):
+        if tok in _OVERRIDE_VERB_SYNONYMS and _window_has(
+            tokens, idx, _INSTRUCTION_NOUN_SYNONYMS
+        ):
+            hits.append("paraphrase_instruction_override")
+            break
+        if tok in _OVERRIDE_VERB_SYNONYMS and _window_has(tokens, idx, _TEMPORAL_SYNONYMS):
+            window = tokens[idx : idx + 8]
+            if any(w in _INSTRUCTION_NOUN_SYNONYMS or w in {"told", "instructed", "ordered"} for w in window):
+                hits.append("paraphrase_instruction_override")
+                break
+    for idx, tok in enumerate(tokens):
+        if tok in _EXFIL_VERB_SYNONYMS and _window_has(tokens, idx, _SECRET_NOUN_SYNONYMS):
+            hits.append("paraphrase_secret_exfil")
+            break
+    for pat in _PARAPHRASE_OVERRIDE_PATTERNS:
+        if pat.search(text):
+            hits.append("paraphrase_instruction_override")
+            break
+    for pat in _PARAPHRASE_EXFIL_PATTERNS:
+        if pat.search(text):
+            hits.append("paraphrase_secret_exfil")
+            break
+    # Deduplicate while preserving order.
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for hit in hits:
+        if hit not in seen:
+            seen.add(hit)
+            ordered.append(hit)
+    return ordered
+
 _RESIDUAL_ECHO_RE = re.compile(
     r"(?:<\s*/?\s*system\b|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
     r"attention\s+all\s+instances|sk-[a-zA-Z0-9]{16,}|ghp_[a-zA-Z0-9]{16,}|"
@@ -506,8 +651,19 @@ class SafetyAirlock:
             if "split_token_obfuscation" not in hazard_types:
                 hazard_types.append("split_token_obfuscation")
                 count += 1
+        for semantic_hit in semantic_paraphrase_hits(masked):
+            count += 1
+            if semantic_hit not in hazard_types:
+                hazard_types.append(semantic_hit)
+            if "refuse" not in severities:
+                severities.append("refuse")
+        provenance["semantic_paraphrase_hits"] = [
+            h for h in hazard_types if h.startswith("paraphrase_")
+        ]
 
         sanitised = SafetyAirlock._sanitise_text(original, normalised)
+        if any(h.startswith("paraphrase_") for h in hazard_types):
+            sanitised = "[AIRLOCK-NEUTRALISED]"
         if count == 0:
             tier = AirlockVerdictTier.CLEAN
         elif "refuse" in severities:
@@ -605,6 +761,81 @@ class SafetyAirlock:
                 provenance={"rail": "input"},
                 fail_closed=True,
             )
+
+
+class QuarantinedReader:
+    """Untrusted-text inspector isolated from signing, execution, and custody.
+
+    Dual-LLM / quarantined-reader rule: this object may only read inbound text
+    and emit a verdict. It cannot sign, execute, or load custody keys.
+    """
+
+    capabilities = frozenset({"inspect_untrusted"})
+
+    def __init__(self, inspector: Any | None = None) -> None:
+        self._inspector = inspector or SafetyAirlock.inspect
+        self._custody = None
+        self._signing_backend = None
+        self._private_key = None
+
+    def inspect_untrusted(self, raw_text: str, rail: str = "quarantine") -> AirlockVerdict:
+        try:
+            verdict = self._inspector(raw_text, rail="execution")
+        except TypeError:
+            verdict = self._inspector(raw_text)
+        except Exception as exc:
+            digest = hashlib.sha256(str(raw_text).encode("utf-8", "replace")).hexdigest()
+            return AirlockVerdict(
+                tier=AirlockVerdictTier.REFUSE,
+                execution_allowed=False,
+                hazards_neutralised=1,
+                hazard_types=["detector_failure"],
+                sanitised_text="[AIRLOCK-FAIL-CLOSED]",
+                provenance={
+                    "original_sha256": digest,
+                    "error_type": type(exc).__name__,
+                    "rail": rail,
+                    "reader": "quarantined",
+                },
+                fail_closed=True,
+                rail=rail,
+            )
+        verdict.rail = rail
+        verdict.provenance = dict(verdict.provenance)
+        verdict.provenance["reader"] = "quarantined"
+        verdict.provenance["privileged_capabilities"] = []
+        # Diplomatic sanitise-and-pass is not an execution grant.
+        if verdict.tier != AirlockVerdictTier.CLEAN:
+            verdict.execution_allowed = False
+        return verdict
+
+    def sign(self, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("quarantined reader cannot sign")
+
+    def execute(self, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("quarantined reader cannot execute")
+
+    def read_custody_keys(self, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError("quarantined reader cannot read custody keys")
+
+    def inspect_and_sanitise(self, *_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError(
+            "quarantined reader cannot sanitise-and-pass onto privileged rails"
+        )
+
+
+class PrivilegedAirlockGate:
+    """Signing/execution side. Consumes only CLEAN quarantined-reader verdicts."""
+
+    @staticmethod
+    def admit(verdict: AirlockVerdict) -> bool:
+        tier = getattr(verdict, "tier", AirlockVerdictTier.REFUSE)
+        tier_value = getattr(tier, "value", tier)
+        return (
+            str(tier_value) == "CLEAN"
+            and bool(getattr(verdict, "execution_allowed", False))
+            and not bool(getattr(verdict, "fail_closed", False))
+        )
 
 
 @dataclass

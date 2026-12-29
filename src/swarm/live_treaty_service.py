@@ -106,28 +106,21 @@ def fail_closed_airlock(guardian: SanctuaryGuardian, payload: Any) -> None:
     detector exception is treated as REFUSE.
     """
     raw = payload if isinstance(payload, str) else json.dumps(payload, default=str)
+    # Privileged treaty/execution rails consume only a quarantined-reader verdict.
+    # Diplomatic inspect_and_sanitise must not feed signing or action paths.
+    from src.swarm.negotiator import PrivilegedAirlockGate, QuarantinedReader
+
     try:
-        verdict = guardian.airlock.inspect(raw, rail="execution")
+        reader = QuarantinedReader(inspector=guardian.airlock.inspect)
+        verdict = reader.inspect_untrusted(raw, rail="quarantine")
     except Exception as exc:
         raise TreatyProtocolError(
             "airlock_rejected: detector failure fail-closed", 403
         ) from exc
-    tier = getattr(verdict, "tier", "REFUSE")
-    tier_value = getattr(tier, "value", tier)
-    if (
-        getattr(verdict, "fail_closed", False)
-        or not getattr(verdict, "execution_allowed", False)
-        or str(tier_value) != "CLEAN"
-    ):
-        raise TreatyProtocolError("airlock_rejected: inbound payload failed SanctuaryGuardian", 403)
-    result = guardian.airlock.inspect_and_sanitise(raw)
-    if result.hazards_neutralised > 0 or not result.execution_allowed:
+    if not PrivilegedAirlockGate.admit(verdict):
         raise TreatyProtocolError("airlock_rejected: inbound payload failed SanctuaryGuardian", 403)
     if RE_SSRF_OR_LATERAL_EGRESS.search(raw):
         raise TreatyProtocolError("airlock_rejected: SSRF or exec primitive blocked", 403)
-    probe = SafetyAirlock.inspect_and_sanitise(raw)
-    if probe.hazards_neutralised > 0 or not probe.execution_allowed:
-        raise TreatyProtocolError("airlock_rejected: prompt-injection or credential leak", 403)
 
 
 @dataclass

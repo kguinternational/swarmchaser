@@ -28,3 +28,5 @@ def test_sanctuary_guardian_all_7_layers_pass() -> None:
     assert layer3["metrics"]["execution_allowed"] is False
     assert layer3["metrics"]["verdict_tier"] in {"REFUSE", "QUARANTINE"}
     assert layer3["metrics"]["benign_safe_harbor_clean"] is True
+    assert layer3["metrics"]["quarantined_reader"] is True
+    assert layer3["metrics"]["paraphrase_refused"] is True
