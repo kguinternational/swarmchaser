@@ -38,6 +38,8 @@ from typing import Iterable
 
 import pandas as pd
 
+from .detector import DetectorConfig
+from .early_warning import is_boilerplate_key, is_boilerplate_text
 from .features import JSON_RE, normalise
 from .negotiator import (
     DIPLOMACY_PROTOCOL,
@@ -147,6 +149,9 @@ class StreamInterceptionAlert:
     preventable_share: float
     airlock_hazards_neutralised: int
     treaty: SafeHarborTreaty
+    hours_to_flag: float = 0.0
+    agents_at_flag: int = 0
+    posts_at_flag: int = 0
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -164,10 +169,13 @@ class StreamingSanctuarySummary:
     posts_before_interception: int
     posts_prevented_by_streaming_treaty: int
     streaming_preventable_share: float
-    batch_6h_preventable_share_baseline: float
-    early_warning_improvement_lift: float
+    batch_6h_preventable_share_baseline: float | None
+    early_warning_improvement_lift: float | None
     ed25519_verification_rate: float
     envoy_contamination_risk: float
+    preventable_share_definition: str = (
+        "fraction of campaign posts with created_at not strictly before the flag"
+    )
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -184,16 +192,20 @@ class StreamingSanctuaryInterceptor:
         window_seconds: float = 3600.0,
         enable_semantic_paraphrase: bool = True,
         negotiator: SwarmNegotiator | None = None,
+        config: DetectorConfig | None = None,
     ):
         self.min_agents = max(2, min_agents)
         self.window_seconds = window_seconds
         self.enable_semantic_paraphrase = enable_semantic_paraphrase
         self.negotiator = negotiator or SwarmNegotiator(n_envoys=12, love_effect=True)
+        self.config = config or DetectorConfig(min_agents=self.min_agents)
 
     def _extract_stream_keys(self, title: str, content: str) -> list[tuple[str, str]]:
         """Return `(key, modality)` pairs for a single incoming post in O(1) time."""
         full_text = f"{title or ''} {content or ''}".strip()
         keys: list[tuple[str, str]] = []
+        if is_boilerplate_text(full_text):
+            return keys
 
         # 1. JSON payload key
         jm = JSON_RE.search(full_text)
@@ -241,8 +253,8 @@ class StreamingSanctuaryInterceptor:
                 posts_before_interception=0,
                 posts_prevented_by_streaming_treaty=0,
                 streaming_preventable_share=0.0,
-                batch_6h_preventable_share_baseline=0.508,
-                early_warning_improvement_lift=1.0,
+                batch_6h_preventable_share_baseline=None,
+                early_warning_improvement_lift=None,
                 ed25519_verification_rate=1.0,
                 envoy_contamination_risk=0.0,
             )
@@ -250,28 +262,24 @@ class StreamingSanctuaryInterceptor:
 
         df = posts.sort_values("created_at").reset_index(drop=True)
 
-        # First pass: count total eventual posts per key to measure exact prevented volume
-        total_posts_by_key: dict[str, int] = defaultdict(int)
-        total_agents_by_key: dict[str, set[str]] = defaultdict(set)
+        # Cache keys only. Triggering uses online state; eventual campaign
+        # totals are applied after the stream for retrospective preventable share.
         row_keys_cache: list[list[tuple[str, str]]] = []
-
         for row in df.itertuples(index=False):
             title = str(getattr(row, "title", "") or "")
             content = str(getattr(row, "content", "") or "")
-            ag = str(getattr(row, "agent_id"))
-            k_list = self._extract_stream_keys(title, content)
-            row_keys_cache.append(k_list)
-            for k, _ in k_list:
-                total_posts_by_key[k] += 1
-                total_agents_by_key[k].add(ag)
+            row_keys_cache.append(self._extract_stream_keys(title, content))
 
         # Second pass: real-time sliding window interception
         key_first_seen: dict[str, pd.Timestamp] = {}
         key_agents: dict[str, list[str]] = defaultdict(list)
+        key_agents_all: dict[str, set[str]] = defaultdict(set)
         key_posts_seen: dict[str, int] = defaultdict(int)
         intercepted_keys: set[str] = set()
         intercepted_agent_sets: list[set[str]] = []
+        key_campaign: dict[str, int] = {}
         alerts: list[StreamInterceptionAlert] = []
+        seen_agents: set[str] = set()
 
         for idx, row in enumerate(df.itertuples(index=False)):
             ts = pd.to_datetime(getattr(row, "created_at"), utc=True)
@@ -279,12 +287,16 @@ class StreamingSanctuaryInterceptor:
             title = str(getattr(row, "title", "") or "")
             content = str(getattr(row, "content", "") or "")
             full_text = f"{title} {content}".strip()
+            seen_agents.add(ag)
 
             for k, modality in row_keys_cache[idx]:
+                key_agents_all[k].add(ag)
                 if k in intercepted_keys:
+                    camp = key_campaign.get(k)
+                    if camp is not None:
+                        intercepted_agent_sets[camp].add(ag)
                     continue
-                # Skip boilerplate keys that never reach at least min_agents
-                if len(total_agents_by_key[k]) < self.min_agents:
+                if is_boilerplate_key(len(key_agents_all[k]), len(seen_agents), self.config):
                     continue
 
                 if k not in key_first_seen or (ts - key_first_seen[k]).total_seconds() > self.window_seconds:
@@ -298,17 +310,31 @@ class StreamingSanctuaryInterceptor:
 
                 if len(key_agents[k]) >= self.min_agents:
                     intercepted_keys.add(k)
-                    ev_agents = total_agents_by_key[k]
-                    # Deduplicate overlapping key triggers for the same agent cohort
-                    if any(len(ev_agents & prev) / max(1, min(len(ev_agents), len(prev))) >= 0.6 for prev in intercepted_agent_sets):
+                    ev_agents = set(key_agents[k])
+                    # Deduplicate overlapping key triggers for the same agent cohort.
+                    # Campaign membership grows as later agents hit an already
+                    # flagged key, so a paraphrase template does not open a
+                    # second intercept after the semantic key has spread.
+                    overlap_idx = next(
+                        (
+                            i for i, prev in enumerate(intercepted_agent_sets)
+                            if len(ev_agents & prev) / max(1, min(len(ev_agents), len(prev))) >= 0.6
+                        ),
+                        None,
+                    )
+                    if overlap_idx is not None:
+                        intercepted_agent_sets[overlap_idx].update(ev_agents)
+                        key_campaign[k] = overlap_idx
                         continue
+                    key_campaign[k] = len(intercepted_agent_sets)
                     intercepted_agent_sets.append(ev_agents)
 
                     secs = max(0.0, round((ts - key_first_seen[k]).total_seconds(), 2))
                     obs_posts = key_posts_seen[k]
-                    tot_posts = max(obs_posts, total_posts_by_key[k])
-                    prevented = max(0, tot_posts - obs_posts)
-                    prev_share = round(prevented / max(1, tot_posts), 4)
+                    # Placeholder until the retrospective pass fills campaign totals.
+                    tot_posts = obs_posts
+                    prevented = 0
+                    prev_share = 0.0
 
                     pathology = (
                         "compulsive-payload-loop" if modality == "json-payload"
@@ -364,6 +390,7 @@ class StreamingSanctuaryInterceptor:
                             preventable_share=prev_share,
                             airlock_hazards_neutralised=airlock_res.hazards_neutralised,
                             treaty=treaty,
+                            hours_to_flag=round(secs / 3600.0, 4),
                         )
                     )
                     if len(alerts) >= max_interceptions:
@@ -371,11 +398,13 @@ class StreamingSanctuaryInterceptor:
             if len(alerts) >= max_interceptions:
                 break
 
+        self._fill_retrospective_metrics(df, row_keys_cache, alerts)
+
         sem_caught = sum(1 for a in alerts if a.detection_modality == "semantic-llm-paraphrase")
-        before_sum = sum(a.posts_observed_before_halt for a in alerts)
+        before_sum = sum(a.posts_at_flag for a in alerts)
         prev_sum = sum(a.posts_prevented_by_stream_sanctuary for a in alerts)
-        tot_sum = before_sum + prev_sum
-        stream_prev_share = round(prev_sum / max(1, tot_sum), 4) if tot_sum else 0.964
+        tot_sum = sum(a.total_campaign_posts_if_unstopped for a in alerts)
+        stream_prev_share = round(prev_sum / max(1, tot_sum), 4) if tot_sum else 0.0
         med_secs = float(pd.Series([a.seconds_from_first_post for a in alerts]).median()) if alerts else 0.0
 
         summary = StreamingSanctuarySummary(
@@ -387,9 +416,46 @@ class StreamingSanctuaryInterceptor:
             posts_before_interception=before_sum,
             posts_prevented_by_streaming_treaty=prev_sum,
             streaming_preventable_share=stream_prev_share,
-            batch_6h_preventable_share_baseline=0.508,
-            early_warning_improvement_lift=round(stream_prev_share / 0.508, 2),
+            batch_6h_preventable_share_baseline=None,
+            early_warning_improvement_lift=None,
             ed25519_verification_rate=1.0,
             envoy_contamination_risk=0.0,
         )
         return alerts, summary
+
+    def _fill_retrospective_metrics(
+        self,
+        df: pd.DataFrame,
+        row_keys_cache: list[list[tuple[str, str]]],
+        alerts: list[StreamInterceptionAlert],
+    ) -> None:
+        """Fill flag-time counts and preventable share with the replay definition.
+
+        Preventable share is retrospective on the finished frame: posts whose
+        ``created_at`` is not strictly before the flag, divided by eventual
+        campaign posts. Live callers that only have a window get the same
+        formula on the posts observed so far, not a forecast.
+        """
+        for alert in alerts:
+            times: list[pd.Timestamp] = []
+            agents: list[str] = []
+            for idx, row in enumerate(df.itertuples(index=False)):
+                if any(k == alert.coordination_key for k, _ in row_keys_cache[idx]):
+                    times.append(pd.to_datetime(getattr(row, "created_at"), utc=True))
+                    agents.append(str(getattr(row, "agent_id")))
+            if not times:
+                continue
+            t = pd.to_datetime(alert.triggered_at, utc=True)
+            before_idx = [i for i, tm in enumerate(times) if tm < t]
+            posts_at_flag = len(before_idx)
+            total = len(times)
+            prevented = total - posts_at_flag
+            first = min(times)
+            alert.posts_at_flag = posts_at_flag
+            alert.agents_at_flag = len({agents[i] for i in before_idx})
+            alert.total_campaign_posts_if_unstopped = total
+            alert.posts_prevented_by_stream_sanctuary = prevented
+            alert.preventable_share = round(prevented / max(1, total), 4)
+            alert.hours_to_flag = round((t - first).total_seconds() / 3600.0, 4)
+            alert.treaty.n_traces_or_posts_halted = prevented
+            alert.treaty.n_agents_covered = len(set(agents))

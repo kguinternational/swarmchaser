@@ -28,7 +28,7 @@ import json
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import pandas as pd
 
@@ -84,6 +84,10 @@ class LiveState:
     detection_modalities: Dict[str, int] = field(default_factory=dict)
     recent_events: List[LiveEvent] = field(default_factory=list)
     active_treaties: List[Dict[str, Any]] = field(default_factory=list)
+    streaming_flag_lead_seconds: List[float] = field(default_factory=list)
+    last_streaming_flag_lead_seconds: Optional[float] = None
+    median_streaming_flag_lead_seconds: Optional[float] = None
+    swarm_detected_hooks_fired: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -102,6 +106,7 @@ class LiveRuntime:
         max_recent_events: int = 50,
         lone_lookback_seconds: float = 259200.0,
         semantic_verdicts_path: Optional[str] = None,
+        heal_callback: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         self.os = os_ or LoveEffectOS()
         self.interceptor = StreamingSanctuaryInterceptor(
@@ -128,6 +133,9 @@ class LiveRuntime:
         self.state = LiveState(started_at=_now(), updated_at=_now())
         self._seen_interceptions: Dict[str, float] = {}
         self._window: Optional[pd.DataFrame] = None
+        # Injected healer loop. Default is a no-op so this runtime does not
+        # depend on `run_automated_heal` or any other branch's healer entrypoint.
+        self._heal_callback: Optional[Callable[[Dict[str, Any]], Any]] = heal_callback
 
     # ------------------------------------------------------------------
     # Ingest
@@ -162,6 +170,8 @@ class LiveRuntime:
                 continue
             self._seen_interceptions[key] = now
             fresh.append(alert)
+            self._record_streaming_lead_time(alert)
+            self.on_swarm_detected(self._swarm_from_alert(alert))
             self._respond(alert)
 
         self._remember_lone_rows(df)
@@ -169,6 +179,43 @@ class LiveRuntime:
 
         self.state.updated_at = _now()
         return fresh
+
+    def set_heal_callback(self, callback: Optional[Callable[[Dict[str, Any]], Any]]) -> None:
+        """Inject or clear the automatic heal handoff. ``None`` restores the no-op."""
+        self._heal_callback = callback
+
+    def on_swarm_detected(self, swarm: Dict[str, Any]) -> Any:
+        """Hook fired as soon as a swarm is flagged.
+
+        Calls the injected heal callback with no human approval gate. If no
+        healer loop is wired, this is a no-op and detection still proceeds.
+        """
+        self.state.swarm_detected_hooks_fired += 1
+        callback = self._heal_callback
+        if callback is None:
+            return None
+        return callback(swarm)
+
+    def _swarm_from_alert(self, alert: StreamInterceptionAlert) -> Dict[str, Any]:
+        return {
+            "coordination_key": alert.coordination_key,
+            "detection_modality": alert.detection_modality,
+            "flagged_at": alert.triggered_at,
+            "seconds_from_first_post": alert.seconds_from_first_post,
+            "hours_to_flag": alert.hours_to_flag,
+            "agents_at_trigger": list(alert.agents_at_trigger),
+            "agents_at_flag": alert.agents_at_flag,
+            "posts_at_flag": alert.posts_at_flag,
+            "preventable_share": alert.preventable_share,
+            "interception_id": alert.interception_id,
+        }
+
+    def _record_streaming_lead_time(self, alert: StreamInterceptionAlert) -> None:
+        lead = float(alert.seconds_from_first_post)
+        self.state.streaming_flag_lead_seconds.append(lead)
+        self.state.last_streaming_flag_lead_seconds = lead
+        series = pd.Series(self.state.streaming_flag_lead_seconds)
+        self.state.median_streaming_flag_lead_seconds = float(series.median())
 
     def load_semantic_verdicts(self, path: str) -> int:
         """Load offline semantic verdicts; returns how many were loaded."""
@@ -373,6 +420,9 @@ class LiveRuntime:
                 "modality": modality,
                 "agents": alert.agents_at_trigger[:5],
                 "seconds_from_first_post": alert.seconds_from_first_post,
+                "hours_to_flag": alert.hours_to_flag,
+                "posts_at_flag": alert.posts_at_flag,
+                "preventable_share": alert.preventable_share,
                 "posts_halted": alert.posts_prevented_by_stream_sanctuary,
                 "work_id": item.work_id,
                 "work_status": item.status,
@@ -413,6 +463,9 @@ class LiveRuntime:
                 4,
             )
         )
+        s["streaming_flag_lead_seconds"] = list(self.state.streaming_flag_lead_seconds)
+        s["median_streaming_flag_lead_seconds"] = self.state.median_streaming_flag_lead_seconds
+        s["last_streaming_flag_lead_seconds"] = self.state.last_streaming_flag_lead_seconds
         return s
 
     def write_state(self, path: Path) -> Path:

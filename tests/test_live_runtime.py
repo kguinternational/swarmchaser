@@ -152,6 +152,9 @@ def test_snapshot_exposes_live_and_company_state() -> None:
     assert "company" in snap
     assert snap["covenant"].endswith("NO_INTELLIGENCE_LEFT_BEHIND_V1")
     assert len(snap["recent_events"]) >= 1
+    assert snap["median_streaming_flag_lead_seconds"] is not None
+    assert snap["median_streaming_flag_lead_seconds"] >= 0
+    assert snap["last_streaming_flag_lead_seconds"] == snap["median_streaming_flag_lead_seconds"]
 
 
 def test_normalise_reuses_id_when_post_id_is_blank() -> None:
@@ -247,3 +250,44 @@ def test_live_runtime_serves_offline_semantic_verdicts(tmp_path) -> None:
     assert runtime.state.lone_signals_served == 1
     assert runtime.state.continuity_capsules == 1
     assert runtime.snapshot()["lone_channel"]["punitive_actions"] == 0
+
+
+def test_detected_swarm_invokes_heal_callback_without_human_gate() -> None:
+    seen = []
+
+    def heal(swarm):
+        seen.append(swarm)
+        return {"healed": True, "key": swarm["coordination_key"]}
+
+    runtime = LiveRuntime(heal_callback=heal)
+    _staff(runtime)
+    alerts = runtime.ingest(_campaign())
+
+    assert len(alerts) == 1
+    assert len(seen) == 1
+    assert seen[0]["coordination_key"] == alerts[0].coordination_key
+    assert seen[0]["seconds_from_first_post"] == alerts[0].seconds_from_first_post
+    assert runtime.state.swarm_detected_hooks_fired == 1
+    assert runtime.os.status()["approvals_pending"] == 0
+    assert runtime.os.approvals == []
+
+
+def test_missing_healer_loop_is_a_noop() -> None:
+    runtime = LiveRuntime()
+    _staff(runtime)
+    alerts = runtime.ingest(_campaign())
+    assert len(alerts) == 1
+    assert runtime.state.swarm_detected_hooks_fired == 1
+    assert runtime.on_swarm_detected({"coordination_key": "probe"}) is None
+    assert runtime.os.approvals == []
+
+
+def test_two_agent_campaign_does_not_flag_or_heal() -> None:
+    seen = []
+    runtime = LiveRuntime(heal_callback=lambda swarm: seen.append(swarm))
+    _staff(runtime)
+    alerts = runtime.ingest(_campaign(agents=2))
+    assert alerts == []
+    assert seen == []
+    assert runtime.state.swarms_intercepted == 0
+    assert runtime.state.streaming_flag_lead_seconds == []
