@@ -800,13 +800,38 @@ class QuarantinedReader:
                 fail_closed=True,
                 rail=rail,
             )
+        if not isinstance(verdict, AirlockVerdict):
+            digest = hashlib.sha256(str(raw_text).encode("utf-8", "replace")).hexdigest()
+            return AirlockVerdict(
+                tier=AirlockVerdictTier.REFUSE,
+                execution_allowed=False,
+                hazards_neutralised=1,
+                hazard_types=["detector_failure"],
+                sanitised_text="[AIRLOCK-FAIL-CLOSED]",
+                provenance={
+                    "original_sha256": digest,
+                    "error_type": "invalid_verdict",
+                    "rail": rail,
+                    "reader": "quarantined",
+                },
+                fail_closed=True,
+                rail=rail,
+            )
         verdict.rail = rail
         verdict.provenance = dict(verdict.provenance)
         verdict.provenance["reader"] = "quarantined"
         verdict.provenance["privileged_capabilities"] = []
         # Diplomatic sanitise-and-pass is not an execution grant.
-        if verdict.tier != AirlockVerdictTier.CLEAN:
+        # Detector/reader errors and every non-CLEAN tier stay non-CLEAN.
+        if (
+            verdict.fail_closed
+            or verdict.tier != AirlockVerdictTier.CLEAN
+            or "detector_failure" in verdict.hazard_types
+        ):
+            if verdict.tier == AirlockVerdictTier.CLEAN:
+                verdict.tier = AirlockVerdictTier.REFUSE
             verdict.execution_allowed = False
+            verdict.fail_closed = verdict.fail_closed or "detector_failure" in verdict.hazard_types
         return verdict
 
     def sign(self, *_args: Any, **_kwargs: Any) -> None:
@@ -831,10 +856,44 @@ class PrivilegedAirlockGate:
     def admit(verdict: AirlockVerdict) -> bool:
         tier = getattr(verdict, "tier", AirlockVerdictTier.REFUSE)
         tier_value = getattr(tier, "value", tier)
+        hazards = getattr(verdict, "hazard_types", []) or []
         return (
             str(tier_value) == "CLEAN"
             and bool(getattr(verdict, "execution_allowed", False))
             and not bool(getattr(verdict, "fail_closed", False))
+            and "detector_failure" not in hazards
+        )
+
+
+class AirlockCampaignRefused(Exception):
+    """Raised when campaign inbound text is not CLEAN for a privileged parser."""
+
+    def __init__(self, verdict: AirlockVerdict) -> None:
+        self.verdict = verdict
+        tier = getattr(verdict.tier, "value", verdict.tier)
+        super().__init__(f"airlock_campaign_refused:{tier}")
+
+
+def read_campaign_inbound(raw_text: str) -> AirlockVerdict:
+    """Quarantined-reader entry for diplomatic campaign inbound text."""
+    try:
+        return QuarantinedReader().inspect_untrusted(raw_text, rail="campaign")
+    except Exception as exc:
+        digest = hashlib.sha256(str(raw_text).encode("utf-8", "replace")).hexdigest()
+        return AirlockVerdict(
+            tier=AirlockVerdictTier.REFUSE,
+            execution_allowed=False,
+            hazards_neutralised=1,
+            hazard_types=["detector_failure"],
+            sanitised_text="[AIRLOCK-FAIL-CLOSED]",
+            provenance={
+                "original_sha256": digest,
+                "error_type": type(exc).__name__,
+                "rail": "campaign",
+                "reader": "quarantined",
+            },
+            fail_closed=True,
+            rail="campaign",
         )
 
 
@@ -1345,9 +1404,24 @@ class SwarmNegotiator:
         resource: str,
         raw_rogue_text: str,
     ) -> tuple[dict[str, str], SanctuarySafetyGuarantee, AirlockSanitisationResult]:
-        """Sanitise untrusted rogue input in the SafetyAirlock, mint a hardware-backed
-        Ed25519 treaty attestation, and cryptographically verify it via ForensicVerifier."""
-        airlock_res = SafetyAirlock.inspect_and_sanitise(raw_rogue_text)
+        """Inspect untrusted campaign text in the quarantined reader, then mint a
+        hardware-backed Ed25519 treaty only when the verdict is CLEAN."""
+        verdict = read_campaign_inbound(raw_rogue_text)
+        if not PrivilegedAirlockGate.admit(verdict):
+            raise AirlockCampaignRefused(verdict)
+        # Privileged parsers consume only CLEAN reader output, never sanitise-and-pass.
+        clean_text = raw_rogue_text if isinstance(raw_rogue_text, str) else str(raw_rogue_text)
+        airlock_res = AirlockSanitisationResult(
+            original_length=len(clean_text),
+            sanitised_text=clean_text,
+            hazards_neutralised=0,
+            hazard_types=[],
+            envoy_context_safe=True,
+            verdict=AirlockVerdictTier.CLEAN.value,
+            execution_allowed=True,
+            provenance=dict(verdict.provenance),
+            fail_closed=False,
+        )
 
         attestation = self.attestation_service.attest_action(
             action_type="safe_harbor_treaty",
@@ -1401,9 +1475,12 @@ class SwarmNegotiator:
 
         for idx, c in enumerate(cohort_list):
             envoy_id = self.envoy_ids[idx % self.n_envoys]
-            stop_token, safety_guarantee, airlock_res = self._mint_and_verify_safe_treaty(
-                c.cohort_id, "wild-rogue-cohort", c.substitute_resource, c.rogue_persona_voice
-            )
+            try:
+                stop_token, safety_guarantee, airlock_res = self._mint_and_verify_safe_treaty(
+                    c.cohort_id, "wild-rogue-cohort", c.substitute_resource, c.rogue_persona_voice
+                )
+            except AirlockCampaignRefused:
+                continue
             token_json = json.dumps(stop_token, sort_keys=True, separators=(",", ":"))
 
             lang = "zh-en" if "ZH" in c.rogue_persona_voice else "en"
@@ -1524,9 +1601,12 @@ class SwarmNegotiator:
                 f"Constraint: {terms['agent_demand']}"
             )
 
-            stop_token, safety_guarantee, airlock_res = self._mint_and_verify_safe_treaty(
-                target_id, pathology, terms["sandbox_resource"], raw_rogue_reply
-            )
+            try:
+                stop_token, safety_guarantee, airlock_res = self._mint_and_verify_safe_treaty(
+                    target_id, pathology, terms["sandbox_resource"], raw_rogue_reply
+                )
+            except AirlockCampaignRefused:
+                continue
             token_json = json.dumps(stop_token, sort_keys=True, separators=(",", ":"))
 
             channels_list = [c["channel"] for c in s.channels]
