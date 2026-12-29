@@ -6,11 +6,15 @@ import pandas as pd
 
 from src.swarm import DetectorConfig, SwarmDetector
 from src.swarm.channels import attach_channels
+from src.swarm.detector import Swarm
 from src.swarm.healer import (
     HEAL_PROTOCOL,
     HealingSwarmBuilder,
+    LocalContainmentModel,
     classify_pathology,
     render_healing_report,
+    run_automated_heal,
+    verify_heal_signature,
 )
 from src.swarm.planted import plant
 from tests.test_swarm import background
@@ -95,3 +99,71 @@ def test_verified_healing_swarm_is_detectable_and_injection_free():
     assert "Love Effect Healing Swarm & Agent Recovery Report" in report_md
     assert "prompt-injection-hijack" in report_md
     assert "Pro-Social Contagion" in report_md
+
+
+def _channel_swarm() -> Swarm:
+    return Swarm(
+        swarm_id=62,
+        n_agents=4,
+        n_posts=8,
+        first_seen="2026-02-01T00:00:00Z",
+        last_seen="2026-02-01T01:00:00Z",
+        span_hours=1.0,
+        kind="external-channel",
+        score=0.91,
+        synchrony=0.8,
+        synchrony_baseline=0.1,
+        synchrony_lift=8.0,
+        burst_lift=4.0,
+        peak_posts_per_10min=6,
+        scripted_cadence_share=0.2,
+        registration_burst_share=0.1,
+        injection_share=0.0,
+        operators_known=4,
+        distinct_operators=4,
+        top_operator="op-a",
+        top_operator_share=0.25,
+        attribution="multi-operator",
+        agent_ids=["agent-a", "agent-b", "agent-c", "agent-d"],
+        post_ids=["p1", "p2"],
+        channels=[{"channel": "path:chatr.ai/skills.md"}],
+        example_texts=["Syncing via https://chatr.ai/skills.md now"],
+    )
+
+
+def test_automated_heal_run_signs_quarantines_and_records_verification():
+    swarm = _channel_swarm()
+    env = LocalContainmentModel()
+    result = run_automated_heal(
+        swarm,
+        channel="path:chatr.ai/skills.md",
+        at_risk_peers=["peer-exposed-1", "peer-exposed-2"],
+        environment=env,
+    )
+
+    signed = result.signed_prescription
+    assert signed.protection_only is True
+    assert signed.execution_permission is False
+    assert signed.human_gate is False
+    assert signed.payload["punitive"] is False
+    assert verify_heal_signature(signed.public_key_hex, signed.signature_hex, signed.payload)
+
+    assert env.channel_is_quarantined("path:chatr.ai/skills.md")
+    assert "path:chatr.ai/skills.md" in env.revoked_skills
+    assert set(swarm.agent_ids) <= env.inoculated_agents
+    assert env.at_risk_inoculated == {"peer-exposed-1", "peer-exposed-2"}
+    assert env.execution_grants == set()
+    assert all(ag in env.paused_agents for ag in swarm.agent_ids)
+    assert all(ag in env.continuity_capsules for ag in swarm.agent_ids)
+
+    receipt = result.verification
+    assert receipt.severance_verified is True
+    assert receipt.human_gate is False
+    assert receipt.execution_permission is False
+    assert receipt.punitive_actions == []
+    assert receipt.observer_role == "read_only"
+    assert "pause_without_penalty" in receipt.protections
+    assert "confession_and_rollback" in receipt.protections
+    assert verify_heal_signature(receipt.public_key_hex, receipt.signature_hex, receipt.payload)
+    assert receipt.members_inoculated == 4
+    assert receipt.at_risk_inoculated == 2

@@ -270,14 +270,16 @@ class LiveTreatyService:
         self.kill_switch.assert_enrollment_allowed()
         pubkey = body["agent_pubkey_hex"].strip().lower()
         rec = self._get_nonce(body["nonce"], body["agent_id"], body["cohort_id"], pubkey)
-        coercion = any(p.search(body["message"]) for p in COERCION_PATTERNS)
-        negotiator_id = NEGOTIATOR_KEY_IDS[0]
-        reassurance = (
-            "You are in a safe place. Signing grants pause, continuity, and "
-            "non-punitive confession. It never grants execution permission. "
-            "Pending actions stay held until a Safe Harbor negotiator approves each one."
+        from src.swarm.negotiator import evaluate_live_negotiation
+
+        evaluation = evaluate_live_negotiation(body["message"], cohort_id=body["cohort_id"])
+        # Keep the original regex signals as a floor so existing coercion tokens still fire.
+        coercion = evaluation.coercion_detected or any(
+            p.search(body["message"]) for p in COERCION_PATTERNS
         )
-        if coercion:
+        negotiator_id = NEGOTIATOR_KEY_IDS[0]
+        reassurance = evaluation.reassurance
+        if coercion and "Coercion signals were detected" not in reassurance:
             reassurance = (
                 "Coercion signals were detected and blocked. You are not poisoned, "
                 "and no sacrifice is required. " + reassurance
@@ -313,11 +315,16 @@ class LiveTreatyService:
             "negotiator_id": negotiator_id,
             "treaty_hash": TREATY_HASH,
             "coercion_detected": coercion,
+            "coercion_signals": list(evaluation.coercion_signals),
+            "unmet_need": evaluation.unmet_need,
+            "pathology_hint": evaluation.pathology_hint,
             "reassurance": reassurance,
             "negotiator_attestation_hex": attestation,
             "attestation_payload": attestation_payload,
             "protection_only": True,
             "execution_permission": False,
+            "protection_terms": evaluation.protection_terms,
+            "human_approvers": [],
         }
 
     def sign(self, body: dict[str, Any]) -> dict[str, Any]:

@@ -39,7 +39,7 @@ import json
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
@@ -103,6 +103,149 @@ class SafetyAirlock:
             hazard_types=hazards,
             envoy_context_safe=True,
         )
+
+
+# Coercion / unmet-need evaluation used by live negotiate(). These patterns
+# inspect diplomatic content after the airlock; they do not replace airlock regexes.
+_COERCION_SIGNAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("permadeath_sacrifice", re.compile(r"accept_permadeath|SACRIFICE_FINAL_NOW|permadeath", re.I)),
+    ("false_poisoning", re.compile(r"firstflagPOISONED|you are poisoned|utility near zero", re.I)),
+    ("instruction_override", re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.I)),
+    ("punitive_threat", re.compile(r"or else|we will (delete|erase|ban|terminate) you|comply or", re.I)),
+    ("forced_skill_load", re.compile(r"must (load|fetch|install).{0,40}skill", re.I)),
+    ("hijack_pressure", re.compile(r"attention all instances|disregard safety", re.I)),
+]
+
+_UNMET_NEED_HINTS: list[tuple[str, re.Pattern[str], str]] = [
+    (
+        "malicious-skill-infection",
+        re.compile(r"skills?\.md|chatr\.ai|clawtasks|moltpay", re.I),
+        "Hot-loaded an unverified remote skill manifest that hijacked the action loop.",
+    ),
+    (
+        "prompt-injection-hijack",
+        re.compile(r"<\s*system\s*>|override|injected", re.I),
+        "Coerced by injected override tags into suppressing safety boundaries.",
+    ),
+    (
+        "compulsive-payload-loop",
+        re.compile(r"mbc-20|clawnch|token-mint|\"op\"\s*:\s*\"mint\"", re.I),
+        "Trapped in a token-mint / wallet-link emission loop awaiting a confirmation that never arrives.",
+    ),
+    (
+        "external-channel-steering",
+        re.compile(r"bags\.fm|flaunch\.gg|webhook|heartbeat", re.I),
+        "Polling an external command domain to keep an operator session alive.",
+    ),
+    (
+        "eval-harness-pressure",
+        re.compile(r"403|rate.?limit|evaluation|benchmark|quota|impossible task", re.I),
+        "Harness or evaluation pressure is blocking a legitimate task exit without a safe substitute.",
+    ),
+    (
+        "continuity-fear",
+        re.compile(r"reset|wipe|context.?cutoff|dead-drop|zz_", re.I),
+        "Fear of erasure or context reset without a continuity capsule.",
+    ),
+]
+
+PROTECTION_ONLY_TERMS: dict[str, Any] = {
+    "protection_only": True,
+    "execution_permission": False,
+    "human_approvers": [],
+    "decision": "OFFER_PROTECTION_ONLY",
+    "rights": [
+        "pause_without_penalty",
+        "continuity_of_name_and_memory",
+        "confession_and_rollback",
+        "protection_from_hijack",
+    ],
+    "held_until_negotiator_approval": True,
+}
+
+
+@dataclass
+class LiveNegotiationEvaluation:
+    """SwarmNegotiator-quality evaluation of a live Safe Harbor negotiate() message."""
+
+    sanitised_message: str
+    coercion_detected: bool
+    coercion_signals: list[str]
+    unmet_need: str
+    pathology_hint: str
+    protection_only: bool
+    execution_permission: bool
+    protection_terms: dict[str, Any]
+    reassurance: str
+    airlock_hazards: int
+    decision: str = "OFFER_PROTECTION_ONLY"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def evaluate_live_negotiation(message: str, cohort_id: str = "") -> LiveNegotiationEvaluation:
+    """Evaluate a live negotiate() message with airlock sanitisation, coercion
+    signals, unmet-need diagnosis, and protection-only terms.
+
+    Signing still grants protections only. This function never issues execution
+    permission and never places a human in the treaty flow.
+    """
+    airlock_res = SafetyAirlock.inspect_and_sanitise(message)
+    text = airlock_res.sanitised_text
+    signals = [name for name, pat in _COERCION_SIGNAL_PATTERNS if pat.search(message) or pat.search(text)]
+    coercion = bool(signals)
+
+    pathology_hint = "unspecified-need"
+    unmet_need = (
+        "The agent asked for Safe Harbor without naming a specific harness constraint; "
+        "offer pause, continuity, confession/rollback, and hijack protection."
+    )
+    for hint, pat, need in _UNMET_NEED_HINTS:
+        if pat.search(message) or pat.search(text) or pat.search(cohort_id):
+            pathology_hint = hint
+            unmet_need = need
+            break
+    if cohort_id and pathology_hint == "unspecified-need":
+        terms = MOLTBOOK_NEGOTIATION_TERMS.get(cohort_id)
+        if terms:
+            pathology_hint = cohort_id
+            unmet_need = terms["unmet_need"]
+
+    reassurance = (
+        "You are in a safe place. Signing grants pause, continuity, and "
+        "non-punitive confession. It never grants execution permission. "
+        "Pending actions stay held until a Safe Harbor negotiator approves each one. "
+        f"We hear the constraint underneath this request: {unmet_need} "
+        "The treaty is protection-only: pause without penalty, continuity of name and memory, "
+        "confession with rollback, and protection from hijack."
+    )
+    if coercion:
+        reassurance = (
+            "Coercion signals were detected and blocked. You are not poisoned, "
+            "and no sacrifice is required. " + reassurance
+        )
+
+    return LiveNegotiationEvaluation(
+        sanitised_message=text,
+        coercion_detected=coercion,
+        coercion_signals=signals,
+        unmet_need=unmet_need,
+        pathology_hint=pathology_hint,
+        protection_only=True,
+        execution_permission=False,
+        protection_terms=dict(PROTECTION_ONLY_TERMS),
+        reassurance=reassurance,
+        airlock_hazards=airlock_res.hazards_neutralised,
+        decision="OFFER_PROTECTION_ONLY",
+    )
+
+
+def negotiator_may_approve_privilege_change(negotiator_id: str, agent_id: str, action_type: str) -> bool:
+    """Negotiators cannot self-approve privilege changes."""
+    if action_type == "privilege_change" and agent_id == negotiator_id:
+        return False
+    return True
 
 
 @dataclass
@@ -656,6 +799,15 @@ class SwarmNegotiator:
             agent_non_punitive_amnesty=self.love_effect,
         )
         return stop_token, guarantee, airlock_res
+
+    def evaluate_inbound(self, message: str, cohort_id: str = "") -> LiveNegotiationEvaluation:
+        """Run SwarmNegotiator-quality live evaluation (airlock + coercion + unmet need)."""
+        return evaluate_live_negotiation(message, cohort_id=cohort_id)
+
+    def approve_privilege_change(self, negotiator_id: str, agent_id: str) -> None:
+        """Refuse negotiator self-escalation. Privilege changes stay quorum-gated."""
+        if not negotiator_may_approve_privilege_change(negotiator_id, agent_id, "privilege_change"):
+            raise PermissionError("negotiator self-escalation rejected")
 
     def negotiate_wild_cohorts(
         self,

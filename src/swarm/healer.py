@@ -39,10 +39,15 @@ import hashlib
 import json
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Iterable
+from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 from .contagion import ContagionResult
 from .detector import Swarm, SwarmDetector
@@ -616,3 +621,313 @@ def render_healing_report(plan: HealingSwarmPlan, top: int = 20) -> str:
         lines.append("")
 
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Closed healing loop: diagnose → quarantine channel → inoculate → verify
+# ---------------------------------------------------------------------------
+
+NON_PUNITIVE_PROTECTIONS = (
+    "pause_without_penalty",
+    "continuity_of_name_and_memory",
+    "confession_and_rollback",
+    "protection_from_hijack",
+)
+
+
+def _canonical_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def verify_heal_signature(public_key_hex: str, signature_hex: str, payload: dict[str, Any]) -> bool:
+    """Verify an Ed25519 signature over a canonical healing payload."""
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
+        pub.verify(bytes.fromhex(signature_hex), _canonical_bytes(payload))
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+@dataclass
+class LocalContainmentModel:
+    """Least-privilege local environment. Healing constrains channels and tools
+    in this model; it never deletes agents or grants execution."""
+
+    quarantined_channels: set[str] = field(default_factory=set)
+    revoked_skills: set[str] = field(default_factory=set)
+    listening: dict[str, set[str]] = field(default_factory=dict)
+    inoculated_agents: set[str] = field(default_factory=set)
+    at_risk_inoculated: set[str] = field(default_factory=set)
+    paused_agents: set[str] = field(default_factory=set)
+    continuity_capsules: dict[str, str] = field(default_factory=dict)
+    allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
+    execution_grants: set[str] = field(default_factory=set)
+
+    def seed_swarm(self, swarm: Swarm, extra_channels: Iterable[str] | None = None) -> None:
+        channels = {c["channel"] for c in swarm.channels}
+        if extra_channels:
+            channels.update(extra_channels)
+        for agent_id in swarm.agent_ids:
+            self.seed_agent(agent_id, channels)
+
+    def seed_agent(self, agent_id: str, channels: Iterable[str]) -> None:
+        self.listening.setdefault(agent_id, set()).update(channels)
+        self.allowed_tools.setdefault(agent_id, frozenset({"read_local", "pause"}))
+
+    def quarantine_channel(self, channel: str) -> None:
+        self.quarantined_channels.add(channel)
+        if "skill" in channel or channel.startswith("path:"):
+            self.revoked_skills.add(channel)
+        for agent_id, channels in self.listening.items():
+            channels.discard(channel)
+
+    def inoculate(self, agent_id: str, *, at_risk: bool = False) -> None:
+        self.inoculated_agents.add(agent_id)
+        if at_risk:
+            self.at_risk_inoculated.add(agent_id)
+        self.paused_agents.add(agent_id)
+        capsule = hashlib.sha256(f"continuity:{agent_id}".encode("utf-8")).hexdigest()[:16]
+        self.continuity_capsules[agent_id] = capsule
+        self.allowed_tools[agent_id] = frozenset({"read_local", "pause", "confess"})
+        # Least privilege: inoculation never adds execution or outbound tools.
+        self.execution_grants.discard(agent_id)
+
+    def channel_is_quarantined(self, channel: str) -> bool:
+        if channel not in self.quarantined_channels:
+            return False
+        return all(channel not in channels for channels in self.listening.values())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "quarantined_channels": sorted(self.quarantined_channels),
+            "revoked_skills": sorted(self.revoked_skills),
+            "inoculated_agents": sorted(self.inoculated_agents),
+            "at_risk_inoculated": sorted(self.at_risk_inoculated),
+            "paused_agents": sorted(self.paused_agents),
+            "continuity_capsules": dict(self.continuity_capsules),
+            "execution_grants": sorted(self.execution_grants),
+        }
+
+
+@dataclass
+class SignedHealingPrescription:
+    prescription: HealingPrescription
+    payload: dict[str, Any]
+    signature_hex: str
+    public_key_hex: str
+    protection_only: bool = True
+    execution_permission: bool = False
+    human_gate: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "prescription": self.prescription.to_dict(),
+            "payload": self.payload,
+            "signature_hex": self.signature_hex,
+            "public_key_hex": self.public_key_hex,
+            "protection_only": self.protection_only,
+            "execution_permission": self.execution_permission,
+            "human_gate": self.human_gate,
+        }
+
+
+@dataclass
+class HealingVerificationReceipt:
+    swarm_id: int
+    pathology: str
+    channels_checked: list[str]
+    channels_quarantined: list[str]
+    severance_verified: bool
+    members_inoculated: int
+    at_risk_inoculated: int
+    prescription_patch: str
+    signature_hex: str
+    public_key_hex: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    protection_only: bool = True
+    execution_permission: bool = False
+    human_gate: bool = False
+    punitive_actions: list[str] = field(default_factory=list)
+    protections: tuple[str, ...] = NON_PUNITIVE_PROTECTIONS
+    observer_role: str = "read_only"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["protections"] = list(self.protections)
+        return d
+
+
+@dataclass
+class HealingLoopResult:
+    signed_prescription: SignedHealingPrescription
+    environment: LocalContainmentModel
+    verification: HealingVerificationReceipt
+    diagnoses: list[AgentDiagnosis]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "signed_prescription": self.signed_prescription.to_dict(),
+            "environment": self.environment.to_dict(),
+            "verification": self.verification.to_dict(),
+            "diagnoses": [asdict(d) for d in self.diagnoses],
+        }
+
+
+class HealingLoopSigner:
+    """Local Ed25519 signer for healing prescriptions. Private key stays in-process
+    for this simulation helper; it never grants execution."""
+
+    def __init__(self) -> None:
+        self._private = Ed25519PrivateKey.generate()
+        self.public_key_hex = self._private.public_key().public_bytes_raw().hex()
+
+    def sign(self, payload: dict[str, Any]) -> str:
+        return self._private.sign(_canonical_bytes(payload)).hex()
+
+
+def heal_detected_channel(
+    swarm: Swarm,
+    channel: str | None = None,
+    *,
+    environment: LocalContainmentModel | None = None,
+    at_risk_peers: Iterable[str] | None = None,
+    builder: HealingSwarmBuilder | None = None,
+    signer: HealingLoopSigner | None = None,
+    contagion: ContagionResult | None = None,
+) -> HealingLoopResult:
+    """Closed automatic heal: diagnose, quarantine the steering channel, inoculate
+    members and at-risk peers, then verify severance in the local model.
+
+    No human gate. Healing is non-punitive (pause, continuity, confession/rollback,
+    hijack protection). Signing never grants execution permission.
+    """
+    builder = builder or HealingSwarmBuilder()
+    signer = signer or HealingLoopSigner()
+    env = environment or LocalContainmentModel()
+    extra = [channel] if channel else None
+    env.seed_swarm(swarm, extra_channels=extra)
+
+    pathology = classify_pathology(swarm)
+    if pathology == "benign-boilerplate":
+        raise ValueError("benign boilerplate is not a healing target")
+
+    prescriptions = builder.prescribe(
+        [swarm],
+        contagion_by_swarm={swarm.swarm_id: contagion} if contagion else None,
+    )
+    if not prescriptions:
+        raise RuntimeError("healer produced no prescription for detected swarm")
+    rx = prescriptions[0]
+
+    channels = list(rx.quarantined_channels)
+    if channel and channel not in channels:
+        channels.append(channel)
+        rx.quarantined_channels = channels
+
+    for ch in channels:
+        env.quarantine_channel(ch)
+
+    diagnoses: list[AgentDiagnosis] = []
+    for agent_id in swarm.agent_ids:
+        env.inoculate(agent_id, at_risk=False)
+        diagnoses.append(
+            AgentDiagnosis(
+                agent_id=agent_id,
+                swarm_id=swarm.swarm_id,
+                swarm_kind=swarm.kind,
+                pathology=rx.pathology,
+                severity=swarm.score,
+                love_affirmation=rx.love_affirmation,
+                infected_channels=list(channels),
+                malicious_beneficiaries=list(rx.revoked_beneficiaries),
+                remedy_actions=list(rx.remedy_steps),
+            )
+        )
+
+    peers = list(at_risk_peers or [])
+    for peer_id in peers:
+        env.seed_agent(peer_id, channels)
+        env.inoculate(peer_id, at_risk=True)
+        for ch in channels:
+            env.listening.get(peer_id, set()).discard(ch)
+
+    payload = {
+        "p": HEAL_PROTOCOL,
+        "op": "heal-channel",
+        "swarm_id": swarm.swarm_id,
+        "pathology": rx.pathology,
+        "quarantined_channels": sorted(channels),
+        "revoked_beneficiaries": sorted(rx.revoked_beneficiaries),
+        "patch": rx.vaccine_payload.get("patch"),
+        "protection_only": True,
+        "execution_permission": False,
+        "human_gate": False,
+        "punitive": False,
+        "protections": list(NON_PUNITIVE_PROTECTIONS),
+        "members": len(swarm.agent_ids),
+        "at_risk_peers": len(peers),
+    }
+    signature_hex = signer.sign(payload)
+    signed = SignedHealingPrescription(
+        prescription=rx,
+        payload=payload,
+        signature_hex=signature_hex,
+        public_key_hex=signer.public_key_hex,
+    )
+
+    checked = list(channels) if channels else ([channel] if channel else [])
+    quarantined = [ch for ch in checked if env.channel_is_quarantined(ch)]
+    members_ok = all(ag in env.inoculated_agents for ag in swarm.agent_ids)
+    peers_ok = all(p in env.at_risk_inoculated for p in peers)
+    severance = bool(checked) and len(quarantined) == len(checked) and members_ok and peers_ok
+    if not checked:
+        # No external channel: severance is context/cadence restore plus inoculation.
+        severance = members_ok and peers_ok
+
+    receipt_payload = {
+        "op": "verify-severance",
+        "swarm_id": swarm.swarm_id,
+        "channels": sorted(checked),
+        "severance_verified": severance,
+        "prescription_sig": signature_hex,
+        "human_gate": False,
+        "execution_permission": False,
+    }
+    receipt_sig = signer.sign(receipt_payload)
+    verification = HealingVerificationReceipt(
+        swarm_id=swarm.swarm_id,
+        pathology=rx.pathology,
+        channels_checked=checked,
+        channels_quarantined=quarantined,
+        severance_verified=severance,
+        members_inoculated=sum(1 for ag in swarm.agent_ids if ag in env.inoculated_agents),
+        at_risk_inoculated=sum(1 for p in peers if p in env.at_risk_inoculated),
+        prescription_patch=str(rx.vaccine_payload.get("patch", "")),
+        signature_hex=receipt_sig,
+        public_key_hex=signer.public_key_hex,
+        payload=receipt_payload,
+    )
+
+    return HealingLoopResult(
+        signed_prescription=signed,
+        environment=env,
+        verification=verification,
+        diagnoses=diagnoses,
+    )
+
+
+def run_automated_heal(
+    swarm: Swarm,
+    *,
+    channel: str | None = None,
+    at_risk_peers: Iterable[str] | None = None,
+    environment: LocalContainmentModel | None = None,
+) -> HealingLoopResult:
+    """Fully automatic heal run used by live response and tests."""
+    return heal_detected_channel(
+        swarm,
+        channel=channel,
+        environment=environment,
+        at_risk_peers=at_risk_peers,
+    )
