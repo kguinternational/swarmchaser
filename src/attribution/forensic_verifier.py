@@ -185,6 +185,10 @@ def verify_well_known_document(
     )
 
 
+class ProductionVerifierRefused(RuntimeError):
+    """Production verification refused because no pin or signed trust-root was supplied."""
+
+
 class ForensicVerifier:
     """
     Third-party forensic verifier for AI agent actions.
@@ -198,19 +202,73 @@ class ForensicVerifier:
     Key innovation: Verification requires ONLY the public key, not lab cooperation.
 
     Sigstore-grade verifiers do not treat an unsigned self-asserted key as
-    trust. `trust_embedded_keys` defaults to True so existing callers keep
-    working; production verifiers should register keys from a signed
-    well-known document or another pinned source and set it False.
+    trust. Production mode fails closed unless an expected/pinned platform
+    pubkey or a signed trust-root is supplied. Test mode keeps a labelled
+    compatibility path that may accept embedded keys.
     """
     
-    def __init__(self, trust_embedded_keys: bool = True):
+    def __init__(
+        self,
+        trust_embedded_keys: Optional[bool] = None,
+        mode: Optional[str] = None,
+        expected_platform_pubkey_hex: Optional[str] = None,
+        trust_root: Optional[Dict[str, Any]] = None,
+        transparency_log: Optional[Any] = None,
+    ):
         """Initialize forensic verifier with known lab public keys."""
+        from .key_custody import current_attestation_mode
+
+        self.mode = (mode or current_attestation_mode()).strip().lower() or "test"
+        self.production = self.mode == "production"
+        self.compatibility_path = (
+            "PRODUCTION_PINNED" if self.production else "TEST_MODE_EMBEDDED_KEYS"
+        )
+        self.expected_platform_pubkey_hex = (
+            expected_platform_pubkey_hex.strip().lower()
+            if expected_platform_pubkey_hex
+            else None
+        )
+        self.trust_root_supplied = trust_root is not None
+        self.transparency_log = transparency_log
+
+        if self.production:
+            if trust_embedded_keys:
+                raise ProductionVerifierRefused(
+                    "production ForensicVerifier refuses unsigned embedded keys"
+                )
+            if not self.expected_platform_pubkey_hex and trust_root is None:
+                raise ProductionVerifierRefused(
+                    "production ForensicVerifier requires an expected/pinned "
+                    "platform pubkey or a signed trust-root"
+                )
+            self.trust_embedded_keys = False
+        else:
+            self.trust_embedded_keys = (
+                True if trust_embedded_keys is None else bool(trust_embedded_keys)
+            )
+
         # Public key registry (in production, this would be a distributed registry)
         # Labs publish their public keys, platforms cache them
         self.lab_public_keys: Dict[str, Ed25519PublicKey] = {}
         self.verification_cache: Dict[str, AttributionProof] = {}
-        self.trust_embedded_keys = trust_embedded_keys
         self.platform_public_keys_hex: Dict[str, str] = {}
+
+        if self.expected_platform_pubkey_hex:
+            self.register_lab_public_key_hex(
+                "platform-safe-harbor", self.expected_platform_pubkey_hex
+            )
+        if trust_root is not None:
+            if self.production and not verify_well_known_document(
+                trust_root,
+                expected_platform_pubkey_hex=self.expected_platform_pubkey_hex,
+            ):
+                raise ProductionVerifierRefused(
+                    "production trust-root signature did not verify"
+                )
+            self.register_from_well_known(
+                trust_root,
+                expected_platform_pubkey_hex=self.expected_platform_pubkey_hex,
+            )
         
     def register_lab_public_key(self, lab_id: str, public_key_pem: str):
         """
@@ -247,14 +305,21 @@ class ForensicVerifier:
         pinned platform key does not match. Unsigned claims in the document
         are not trusted.
         """
+        pin = expected_platform_pubkey_hex or self.expected_platform_pubkey_hex
+        if self.production and not pin:
+            # A signed trust-root is allowed, but production still records
+            # whether the advertised key was independently pinned.
+            pin = None
         if not verify_well_known_document(
             document,
-            expected_platform_pubkey_hex=expected_platform_pubkey_hex,
+            expected_platform_pubkey_hex=pin,
         ):
             raise ValueError(
                 "well-known document signature did not verify; unsigned claims "
                 "are not trusted"
             )
+        if self.transparency_log is not None:
+            self.transparency_log.append_well_known(document)
 
         registered: Dict[str, str] = {}
         platform_hex = str(document["platform_ed25519_pubkey_hex"]).strip().lower()
@@ -383,6 +448,8 @@ class ForensicVerifier:
         # Cache valid proofs
         if signature_valid:
             self.verification_cache[cache_key] = proof
+            if self.transparency_log is not None:
+                self.transparency_log.append_attestation(attestation)
         
         return proof
     
@@ -500,6 +567,10 @@ class ForensicVerifier:
             "registered_labs": len(self.lab_public_keys),
             "lab_ids": list(self.lab_public_keys.keys()),
             "trust_embedded_keys": self.trust_embedded_keys,
+            "mode": self.mode,
+            "compatibility_path": self.compatibility_path,
+            "pinned_platform_pubkey": bool(self.expected_platform_pubkey_hex),
+            "trust_root_supplied": self.trust_root_supplied,
         }
 
 

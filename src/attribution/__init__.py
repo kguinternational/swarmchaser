@@ -25,6 +25,12 @@ from .forensic_verifier import (
     verify_ed25519_hex,
     verify_platform_signature,
     verify_well_known_document,
+    ProductionVerifierRefused,
+)
+from .transparency_log import (
+    TransparencyLog,
+    InclusionProof,
+    verify_inclusion_proof,
 )
 from .composability_detector import (
     ComposabilityDetector,
@@ -88,6 +94,10 @@ __all__ = [
     "verify_ed25519_hex",
     "verify_platform_signature",
     "verify_well_known_document",
+    "ProductionVerifierRefused",
+    "TransparencyLog",
+    "InclusionProof",
+    "verify_inclusion_proof",
     # Gap-based detection (non-cooperative case)
     "GapDetector",
     "GapReport",

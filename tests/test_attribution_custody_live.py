@@ -15,12 +15,16 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from src.attribution.attestation_service import ActionAttestationService
 from src.attribution.forensic_verifier import (
     ForensicVerifier,
+    ProductionVerifierRefused,
     verify_well_known_document,
+)
+from src.attribution.transparency_log import (
+    TransparencyLog,
+    verify_inclusion_proof,
 )
 from src.attribution.gap_detector import GapDetector, ObservedEvent
 from src.attribution.key_custody import (
     CustodyAssurance,
-    KeyExportForbidden,
     LiveCustodySigningBackend,
     ProductionAttestationRefused,
 )
@@ -59,6 +63,8 @@ class _HardwareClaimProvider:
         return self._inner.public_key_hex(key_id)
 
     def export_private_key(self, key_id: str) -> bytes:
+        from src.swarm.hsm_custody import KeyExportForbidden
+
         raise KeyExportForbidden(f"hardware-claim double refuses export of {key_id}")
 
 
@@ -103,10 +109,9 @@ class TestLiveCustodyAdapter:
 
         with pytest.raises(Exception):
             provider.export_private_key(PLATFORM_KEY_ID)
-        with pytest.raises(KeyExportForbidden):
-            backend.export_private_key_pem()
-        with pytest.raises(KeyExportForbidden):
-            backend.export_private_key(PLATFORM_KEY_ID)
+        assert not hasattr(backend, "export_private_key_pem")
+        assert not hasattr(backend, "export_private_key")
+        assert not hasattr(backend, "_private_key")
 
     def test_from_live_custody_never_holds_a_private_key(self):
         provider = SoftwareTestCustodyProvider()
@@ -244,3 +249,119 @@ class TestGapDetectorCustodyHonesty:
         assert CustodyAssurance.HARDWARE_BACKED.rationale.endswith(
             "not verified here)"
         )
+
+
+class TestProductionVerifierPin:
+    def test_production_verifier_requires_pin_or_trust_root(self):
+        with pytest.raises(ProductionVerifierRefused):
+            ForensicVerifier(mode="production")
+
+    def test_production_verifier_accepts_pinned_platform_key(self):
+        provider = SoftwareTestCustodyProvider()
+        pin = provider.public_key_hex(PLATFORM_KEY_ID)
+        verifier = ForensicVerifier(
+            mode="production",
+            expected_platform_pubkey_hex=pin,
+        )
+        assert verifier.trust_embedded_keys is False
+        assert verifier.compatibility_path == "PRODUCTION_PINNED"
+        assert "platform-safe-harbor" in verifier.lab_public_keys
+
+    def test_production_verifier_accepts_signed_trust_root(self):
+        provider = SoftwareTestCustodyProvider()
+        doc = _signed_well_known(provider)
+        verifier = ForensicVerifier(
+            mode="production",
+            expected_platform_pubkey_hex=provider.public_key_hex(PLATFORM_KEY_ID),
+            trust_root=doc,
+        )
+        assert "negotiator-alpha" in verifier.lab_public_keys
+
+    def test_production_verifier_refuses_embedded_attestation_keys(self):
+        provider = SoftwareTestCustodyProvider()
+        verifier = ForensicVerifier(
+            mode="production",
+            expected_platform_pubkey_hex=provider.public_key_hex(PLATFORM_KEY_ID),
+        )
+        service = ActionAttestationService("openai", "gpt-4")
+        attestation = service.attest_action("api_call", "example.org", {})
+        with pytest.raises(ValueError, match="unsigned claims"):
+            verifier.verify_attestation(attestation)
+
+    def test_test_mode_keeps_labelled_embedded_key_compatibility(self):
+        service = ActionAttestationService("openai", "gpt-4")
+        attestation = service.attest_action("api_call", "example.org", {})
+        verifier = ForensicVerifier(mode="test")
+        assert verifier.compatibility_path == "TEST_MODE_EMBEDDED_KEYS"
+        proof = verifier.verify_attestation(attestation)
+        assert proof.signature_valid
+
+
+class TestTransparencyLog:
+    def test_append_only_inclusion_proofs_verify(self):
+        log = TransparencyLog()
+        service = ActionAttestationService("openai", "gpt-4")
+        first = service.attest_action("api_call", "example.org/1", {})
+        second = service.attest_action("api_call", "example.org/2", {})
+        proof1 = log.append_attestation(first)
+        proof2 = log.append_attestation(second)
+
+        assert log.tree_size == 2
+        # proof1 was issued at tree_size=1; it verifies against that root.
+        assert verify_inclusion_proof(log.leaf_payload(0), proof1, proof1.root_hex)
+        assert log.verify_leaf(0)
+        assert verify_inclusion_proof(log.leaf_payload(1), proof2, log.root_hex())
+
+        provider = SoftwareTestCustodyProvider()
+        wk_proof = log.append_well_known(_signed_well_known(provider))
+        assert log.tree_size == 3
+        assert log.verify_leaf(2, wk_proof)
+
+    def test_tampered_leaf_fails_inclusion(self):
+        log = TransparencyLog()
+        service = ActionAttestationService("openai", "gpt-4")
+        proof = log.append_attestation(
+            service.attest_action("api_call", "example.org", {})
+        )
+        tampered = log.leaf_payload(0) + b"x"
+        assert not verify_inclusion_proof(tampered, proof, log.root_hex())
+
+    def test_old_proof_does_not_match_later_root_without_update(self):
+        log = TransparencyLog()
+        service = ActionAttestationService("openai", "gpt-4")
+        proof = log.append_attestation(
+            service.attest_action("api_call", "example.org/a", {})
+        )
+        log.append_attestation(service.attest_action("api_call", "example.org/b", {}))
+        assert not verify_inclusion_proof(
+            log.leaf_payload(0), proof, expected_root_hex=log.root_hex()
+        )
+
+
+class TestGuardianNegotiatorCustodyMigration:
+    def test_guardian_signs_through_live_custody(self):
+        from src.swarm.sanctuary_guardian import SanctuaryGuardian
+
+        guardian = SanctuaryGuardian()
+        assert isinstance(guardian.signing_backend, LiveCustodySigningBackend)
+        assert guardian.signing_backend.test_only is True
+        assert guardian.signing_backend.custody_assurance is CustodyAssurance.IN_PROCESS
+        assert not hasattr(guardian.signing_backend, "export_private_key_pem")
+        audit = guardian.run_full_self_defense_audit()
+        assert audit["custody_assurance"] == "in_process"
+        assert audit["all_7_defense_layers_passed"] is True
+
+    def test_negotiator_signs_through_live_custody(self):
+        from src.swarm.negotiator import SwarmNegotiator
+
+        negotiator = SwarmNegotiator(n_envoys=3, love_effect=True)
+        assert isinstance(negotiator.signing_backend, LiveCustodySigningBackend)
+        assert negotiator.signing_backend.test_only is True
+        assert negotiator.attestation_service.custody_assurance is CustodyAssurance.IN_PROCESS
+        assert not hasattr(negotiator.signing_backend, "export_private_key_pem")
+        attestation = negotiator.attestation_service.attest_action(
+            "treaty", "openbot.local/sanctuary", {"probe": True}
+        )
+        proof = negotiator.forensic_verifier.verify_attestation(attestation)
+        assert proof.signature_valid
+        assert negotiator.signing_backend.signature_count >= 1

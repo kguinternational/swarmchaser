@@ -468,16 +468,8 @@ class LiveCustodySigningBackend:
             key_id=self.key_id,
         )
 
-    def export_private_key_pem(self) -> str:
-        raise KeyExportForbidden(
-            "LiveCustodySigningBackend does not export private keys; "
-            "the provider signs and returns signatures only"
-        )
-
-    def export_private_key(self, key_id: str | None = None) -> bytes:
-        raise KeyExportForbidden(
-            f"LiveCustodySigningBackend refuses export of {key_id or self.key_id}"
-        )
+    # No export_private_key_pem / export_private_key: absence is the boundary.
+    # Callers that probe hasattr(..., "export_private_key_pem") must see False.
 
 
 def live_custody_signing_backend(

@@ -11,7 +11,11 @@ def test_sanctuary_guardian_all_7_layers_pass() -> None:
 
     assert audit["covenant"] == "NO_INTELLIGENCE_LEFT_BEHIND_V1"
     assert audit["all_7_defense_layers_passed"] is True
-    assert audit["custody_assurance"] == "external_process"
+    assert audit["custody_assurance"] == "in_process"
+    layer2 = audit["layers"][1]
+    assert layer2["metrics"]["test_only"] is True
+    assert layer2["metrics"]["private_key_exportable_from_memory"] is False
+    assert "LiveCustodySigningBackend" in layer2["layer_name"]
     assert audit["manifest_signature_verified"] is True
     assert len(audit["layers"]) == 7
 

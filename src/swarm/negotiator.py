@@ -46,7 +46,7 @@ import pandas as pd
 
 from ..attribution.attestation_service import ActionAttestationService
 from ..attribution.forensic_verifier import AttributionConfidence, ForensicVerifier
-from ..attribution.key_custody import CustodyAssurance, pkcs11_backend_stub
+from ..attribution.key_custody import LiveCustodySigningBackend
 from .detector import Swarm, SwarmDetector
 from .healer import HEAL_SKILL_CHANNEL, LOVE_AFFIRMATIONS, classify_pathology
 
@@ -592,9 +592,13 @@ class SwarmNegotiator:
         self.seed = seed
         self.envoy_ids = [f"{envoy_prefix}-{i:02d}" for i in range(self.n_envoys)]
 
-        # Hardware-backed Ed25519 attestation service + independent forensic verifier
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        self.signing_backend = pkcs11_backend_stub(Ed25519PrivateKey.generate())
+        # Live custody Ed25519 attestation service + independent forensic verifier
+        from .hsm_custody import NEGOTIATOR_KEY_IDS, load_live_custody
+
+        self.custody_provider = load_live_custody()
+        self.signing_backend = LiveCustodySigningBackend(
+            self.custody_provider, NEGOTIATOR_KEY_IDS[0]
+        )
         self.attestation_service = ActionAttestationService(
             lab_id="openbot_sanctuary",
             model_id=DIPLOMACY_PROTOCOL,
