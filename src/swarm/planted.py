@@ -3,8 +3,10 @@
 Real Moltbook data has no ground-truth swarm labels, so recall is measured by
 planting swarms of known shape into the real corpus and checking whether the
 detector recovers them. Each planted swarm models one coordination strategy
-seen in the wild, plus one deliberately evasive strategy the detector is not
-expected to catch (to keep the evaluation honest about its blind spot).
+seen in the wild. The synchronised different-text swarm that used to be a
+blind spot is now planted with a shared target so behavioural keys can be
+scored. A remaining timing-only swarm with no shared target is still marked
+undetectable, so recall stays honest about where coverage ends.
 """
 
 from __future__ import annotations
@@ -102,10 +104,20 @@ def plant(posts: pd.DataFrame, agents: pd.DataFrame, seed: int = 42, size: int =
     emit("operator-fleet", ids, texts, _times(rng, t0 + pd.Timedelta(hours=30), 12, 86400),
          operator="planted_operator_x")
 
-    # F. evasive: synchronised burst, fully distinct text, distinct operators.
+    # F. previously missed: synchronised burst, fully distinct text, shared
+    # target URL, distinct operators. Text keys cannot see this; a BLOC-style
+    # action/timing/target signature can.
+    ids = _ids(size, "syncdiff")
+    texts = [" ".join(rng.choice(VOCAB, 25)) + " https://planted-sync.example/drop" for _ in ids]
+    emit("sync-different-text", ids, texts, _times(rng, t0 + pd.Timedelta(hours=40), size, 300),
+         detectable=True)
+
+    # G. remaining blind spot: synchronised burst, fully distinct text, no
+    # shared target or payload. Timing alone is not enough to link agents
+    # without collapsing precision on a busy platform.
     ids = _ids(size, "evasive")
     texts = [" ".join(rng.choice(VOCAB, 25)) for _ in ids]
-    emit("evasive-timing-only", ids, texts, _times(rng, t0 + pd.Timedelta(hours=40), size, 300),
+    emit("evasive-timing-only", ids, texts, _times(rng, t0 + pd.Timedelta(hours=55), size, 300),
          detectable=False)
 
     planted_posts = pd.DataFrame(rows)

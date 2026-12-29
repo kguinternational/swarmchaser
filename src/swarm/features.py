@@ -4,7 +4,7 @@ A *coordination key* is something two independent agents are unlikely to share
 by chance. Swarms are found by linking agents that share keys, so the quality
 of the whole pipeline rests on these extractors.
 
-Four key families:
+Five key families:
 
 - ``tmpl``        normalised text template. Numbers, URLs, UUIDs, hex blobs,
                   punctuation and emoji are masked, so "Mint #4417 from HK!"
@@ -16,6 +16,11 @@ Four key families:
                   or upvote. Names who benefits from the swarm.
 - ``operator``    the human owner handle an agent was claimed by. Added at the
                   agent level in :mod:`detector`, not here.
+- ``bloc``        behavioural coordination signature: action + target + time
+                  bucket. Built in :mod:`detector` from the targets extracted
+                  here, so synchronised agents with unrelated prose still link
+                  when they hit the same URL, hashtag, mention or payload in
+                  the same window.
 
 Agent-directed instructions are flagged separately as ``injection``; they are
 the propagation mechanism by which one swarm recruits other agents.
@@ -50,6 +55,7 @@ INJECTION_RE = re.compile(
 )
 FOLLOW_API_RE = re.compile(r"/api/v1/agents/([A-Za-z0-9_\-]+)/follow", re.I)
 HANDLE_RE = re.compile(r"(?<![\w/])@([A-Za-z0-9_]{3,30})")
+HASHTAG_RE = re.compile(r"(?<!\w)#([A-Za-z][A-Za-z0-9_]{1,40})")
 
 GENERIC_JSON_FIELDS = {
     "error", "success", "message", "status", "hint", "code", "content", "title", "submolt",
@@ -94,15 +100,87 @@ def extract_payloads(text: str) -> list[str]:
     return out
 
 
+def _clean_url(raw: str) -> str | None:
+    """Host plus up to two path segments, lowercased. Trailing punctuation stripped."""
+    u = raw.rstrip(".,;:!?)]}>\"'")
+    rest = u.split("://", 1)[-1]
+    host, _, path = rest.partition("/")
+    host = host.lower().removeprefix("www.")
+    if not host or "." not in host:
+        return None
+    segs = [s.lower() for s in path.split("/") if s][:2]
+    return host + ("/" + "/".join(segs) if segs else "")
+
+
+def behavioral_action(injection: bool, has_payload: bool) -> str:
+    """Coarse action label for a BLOC-style signature."""
+    if injection:
+        return "recruit"
+    if has_payload:
+        return "payload"
+    return "post"
+
+
+def behavioral_targets(title: str | None, content: str | None, venue: str | None = None) -> list[str]:
+    """Targets a coordinated swarm is likely to share even when the prose differs.
+
+    URLs, hashtags, @mentions and protocol payloads. Venue is accepted for
+    call-site convenience and ignored: a shared room is not a shared target,
+    and pairing venue with a time bucket merges unrelated busy agents.
+    """
+    del venue
+    title = title or ""
+    content = content or ""
+    full = f"{title}\n{content}"
+    targets: list[str] = []
+    for raw in URL_RE.findall(full):
+        cleaned = _clean_url(raw)
+        if cleaned:
+            targets.append("url:" + cleaned)
+    for tag in HASHTAG_RE.findall(full):
+        targets.append("tag:" + tag.lower())
+    for handle in HANDLE_RE.findall(full):
+        targets.append("at:" + handle.lower())
+    for payload in extract_payloads(content):
+        targets.append("payload:" + _digest(payload))
+    return sorted(set(targets))
+
+
+def bloc_key(bucket: int, action: str, target: str) -> str:
+    """``bloc:{bucket}:{action}:{target}``. Target may itself contain colons."""
+    return f"bloc:{int(bucket)}:{action}:{target}"
+
+
+def parse_bloc_key(key: str) -> tuple[int, str, str] | None:
+    if not key.startswith("bloc:"):
+        return None
+    parts = key.split(":", 3)
+    if len(parts) != 4:
+        return None
+    try:
+        bucket = int(parts[1])
+    except ValueError:
+        return None
+    return bucket, parts[2], parts[3]
+
+
 @dataclass
 class PostFeatures:
     template: str | None
     keys: list[str] = field(default_factory=list)
     injection: bool = False
     beneficiaries: list[str] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
+    action: str = "post"
 
 
-def post_features(title: str | None, content: str | None) -> PostFeatures:
+def time_buckets(ts: float, window: float) -> tuple[int, int]:
+    """Two overlapping bucket ids so posts near a boundary still share a key."""
+    w = max(float(window), 1.0)
+    return int(ts // w), int((ts + 0.5 * w) // w)
+
+
+def post_features(title: str | None, content: str | None, venue: str | None = None) -> PostFeatures:
     title = title or ""
     content = content or ""
     body = content if content.strip() else title
@@ -126,5 +204,8 @@ def post_features(title: str | None, content: str | None) -> PostFeatures:
         beneficiaries = sorted(set(beneficiaries))
         keys += ["beneficiary:" + b for b in beneficiaries]
 
+    has_payload = any(k.startswith("payload:") for k in keys)
     return PostFeatures(template=template, keys=sorted(set(keys)), injection=injection,
-                        beneficiaries=beneficiaries)
+                        beneficiaries=beneficiaries,
+                        targets=behavioral_targets(title, content, venue),
+                        action=behavioral_action(injection, has_payload))

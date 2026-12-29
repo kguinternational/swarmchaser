@@ -90,7 +90,7 @@ def test_minhash_near_duplicates_share_a_bucket_and_strangers_do_not():
 # ---------------------------------------------------------------- detection
 
 @pytest.mark.parametrize("name", ["exact-copy", "light-paraphrase", "heavy-paraphrase", "shared-payload",
-                                  "injection-recruitment", "operator-fleet"])
+                                  "injection-recruitment", "operator-fleet", "sync-different-text"])
 def test_planted_swarm_recovered(planted_run, name):
     _, res = planted_run
     r = res[name]

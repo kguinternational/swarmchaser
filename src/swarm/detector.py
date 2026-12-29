@@ -2,14 +2,18 @@
 
 Pipeline
 --------
-1. Every post yields coordination keys (:mod:`features`, :mod:`minhash`).
+1. Every post yields coordination keys (:mod:`features`, :mod:`minhash`),
+   including a behavioural ``bloc`` signature of action + target + time
+   bucket so synchronised agents with unrelated prose still link.
 2. A key is *evidence* only if at least ``min_agents`` distinct agents carry
    it. Keys carried by a huge share of all agents are dropped as platform
-   boilerplate.
+   boilerplate. The same cap applies to behavioural targets that are popular
+   across the whole corpus, not only inside one time bucket.
 3. Agents and evidence keys form a bipartite graph. Each connected component
    with ``>= min_agents`` agents is a candidate swarm. Union-find keeps this
    linear in the number of (agent, key) pairs, so no agent-agent clique is
-   ever materialised.
+   ever materialised. Text keys and behavioural keys that share members fuse
+   into one campaign rather than being scored as unrelated finds.
 4. Each candidate is scored on behavioural signals that do not depend on the
    text match that found it: cross-agent synchrony against a random-sample
    baseline, burstiness, scripted cadence, registration bursts, operator
@@ -29,7 +33,7 @@ import numpy as np
 import pandas as pd
 
 from ..attribution.range_registry import Confidence
-from .features import post_features
+from .features import bloc_key, parse_bloc_key, post_features, time_buckets
 from .minhash import MinHasher
 
 
@@ -41,6 +45,10 @@ class DetectorConfig:
     """Drop keys carried by more than this share of all agents (boilerplate)."""
     use_near_duplicates: bool = True
     use_operator_links: bool = True
+    use_behavioral_keys: bool = True
+    """Link agents that share action + target + time bucket (BLOC / CooRTweet)."""
+    bloc_window_s: float = 300.0
+    """Width of each overlapping behavioural time bucket."""
     sync_window_s: float = 60.0
     burst_window_s: float = 600.0
     registration_window_s: float = 3600.0
@@ -212,10 +220,15 @@ def _kind(families: Counter, injection_share: float, payload_share: float, top_s
     # looks like. Shared origin, but no evidence of coordinated action.
     if n_agents >= 50 and lift < 2 and burst_lift < 1.5 and posts_per_agent <= 1.3:
         return "convergent boilerplate (likely benign)"
-    if families.get("operator", 0) and not (families.get("tmpl") or families.get("near") or families.get("payload")):
+    textish = families.get("tmpl") or families.get("near") or families.get("payload") or families.get("beneficiary")
+    if families.get("operator", 0) and not textish:
         return "sockpuppet fleet (shared operator)"
+    if families.get("bloc", 0) and not textish and not families.get("operator"):
+        return "behavioral coordination (timing+target)"
     if known and top_share >= 0.8:
         return "single-operator copy wave"
+    if families.get("bloc", 0) and textish:
+        return "fused text+behavior wave"
     return "copy-paste wave"
 
 
@@ -231,8 +244,11 @@ class SwarmDetector:
         payload = np.zeros(len(posts), dtype=bool)
         templates: list[str | None] = []
         bens: list[list[str]] = []
+        venues = posts["venue"].to_numpy() if "venue" in posts.columns else np.array([""] * len(posts))
+        times = posts["ts"].to_numpy() if "ts" in posts.columns else None
         for i, (title, content) in enumerate(zip(posts["title"].to_numpy(), posts["content"].to_numpy())):
-            f = post_features(title, content)
+            venue = venues[i] if i < len(venues) else ""
+            f = post_features(title, content, venue=venue)
             injection[i] = f.injection
             payload[i] = any(k.startswith("payload:") for k in f.keys)
             templates.append(f.template)
@@ -240,6 +256,11 @@ class SwarmDetector:
             for k in f.keys:
                 rows_post.append(i)
                 rows_key.append(k)
+            if self.cfg.use_behavioral_keys and times is not None and f.targets:
+                for bucket in time_buckets(float(times[i]), self.cfg.bloc_window_s):
+                    for tgt in f.targets:
+                        rows_post.append(i)
+                        rows_key.append(bloc_key(bucket, f.action, tgt))
         if self.cfg.use_near_duplicates:
             cluster = self._near_clusters({t for t in templates if t})
             for i, t in enumerate(templates):
@@ -342,8 +363,28 @@ class SwarmDetector:
         evidence = set(key_agents[key_agents >= cfg.min_agents].index)
         # Near-duplicate clusters that span a large share of all agents are
         # topical similarity ("hi, I'm an AI assistant..."), not coordination.
+        # Behavioural keys get the same boilerplate cap, plus a corpus-wide
+        # target cap so a popular URL cannot glue every agent who posted it
+        # in some busy window.
         cap = max(cfg.min_agents, 50, int(cfg.max_key_agent_share * posts["agent_id"].nunique()))
         evidence = {k for k in evidence if not (k.startswith("near:") and key_agents[k] > cap)}
+        if cfg.use_behavioral_keys:
+            target_agents: dict[str, set[str]] = defaultdict(set)
+            for key, agents_for_key in pk.groupby("key")["agent_id"]:
+                parsed = parse_bloc_key(key)
+                if parsed:
+                    target_agents[parsed[2]].update(agents_for_key.tolist())
+            popular_targets = {t for t, members in target_agents.items() if len(members) > cap}
+
+            def _keep_bloc(k: str) -> bool:
+                parsed = parse_bloc_key(k)
+                if parsed is None:
+                    return True
+                if key_agents.get(k, 0) > cap:
+                    return False
+                return parsed[2] not in popular_targets
+
+            evidence = {k for k in evidence if _keep_bloc(k)}
         pk = pk[pk["key"].isin(evidence)]
 
         agent_meta = None
@@ -381,13 +422,18 @@ class SwarmDetector:
             # A campaign found only through near-duplicate buckets must have
             # texts that are actually similar; otherwise it is LSH noise.
             fams = {_family(k) for k in keys}
-            if fams == {"near"} and sim < cfg.min_near_similarity:
+            has_bloc = "bloc" in fams
+            # Behavioural corroboration can rescue a weak paraphrase cluster:
+            # the texts look unalike, but the agents hit the same target in
+            # the same window. Without that second signal the old gates stay.
+            if fams == {"near"} and sim < cfg.min_near_similarity and not has_bloc:
                 continue
             # Linked only by a named beneficiary: real recruitment campaigns
             # repeat their pitch; unrelated posts that merely @-mention a famous
             # account (and quote an injection phrase, e.g. in a security guide)
             # do not. Found in the precision review, see eval/README.md.
-            if "beneficiary" in fams and fams <= {"beneficiary", "near"} and sim < cfg.min_beneficiary_similarity:
+            if ("beneficiary" in fams and fams <= {"beneficiary", "near"}
+                    and sim < cfg.min_beneficiary_similarity and not has_bloc):
                 continue
             s = self._score(len(swarms), comp, sp, keys, agent_meta, all_ts, all_agents, rng)
             s.text_similarity = round(sim, 3)
@@ -453,6 +499,10 @@ class SwarmDetector:
         score = (0.25 * size_term + 0.25 * sync_term + 0.10 * repeat_term + 0.10 * scripted
                  + 0.10 * reg_burst + 0.10 * min(1.0, injection_share * 5)
                  + 0.10 * (top_share if known >= 3 else 0.0))
+        text_families = fam.get("tmpl", 0) + fam.get("near", 0) + fam.get("payload", 0) + fam.get("beneficiary", 0)
+        if fam.get("bloc", 0) and text_families:
+            # Text match and timing+target agreement are independent; fuse them.
+            score = min(1.0, score + 0.05)
 
         ben = Counter(b for bl in sp["beneficiaries"] for b in bl)
         examples = (sp["template"].dropna().value_counts().index[:3].tolist()
