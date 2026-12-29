@@ -63,3 +63,17 @@ class MinHasher:
             return {" ".join(w[i:i + shingle]) for i in range(max(0, len(w) - shingle + 1))}
         A, B = sh(a), sh(b)
         return len(A & B) / len(A | B) if A and B else 0.0
+
+    @staticmethod
+    def sequence_jaccard(a: str, b: str) -> float:
+        """Jaccard over rhythm tokens (``g90-g90-g90``) for near-matching cadences."""
+        A = {t for t in a.split("-") if t}
+        B = {t for t in b.split("-") if t}
+        # Order matters for cadence, so also score positional agreement.
+        ta, tb = [t for t in a.split("-") if t], [t for t in b.split("-") if t]
+        if not ta or not tb:
+            return 0.0
+        n = min(len(ta), len(tb))
+        pos = sum(1 for i in range(n) if ta[i] == tb[i]) / max(len(ta), len(tb))
+        bag = len(A & B) / len(A | B) if A and B else 0.0
+        return 0.5 * (pos + bag)

@@ -3,8 +3,8 @@
 Real Moltbook data has no ground-truth swarm labels, so recall is measured by
 planting swarms of known shape into the real corpus and checking whether the
 detector recovers them. Each planted swarm models one coordination strategy
-seen in the wild, plus one deliberately evasive strategy the detector is not
-expected to catch (to keep the evaluation honest about its blind spot).
+seen in the wild, including a timing-only swarm with no shared target that
+must be recovered by rhythm / burst alignment.
 """
 
 from __future__ import annotations
@@ -102,11 +102,27 @@ def plant(posts: pd.DataFrame, agents: pd.DataFrame, seed: int = 42, size: int =
     emit("operator-fleet", ids, texts, _times(rng, t0 + pd.Timedelta(hours=30), 12, 86400),
          operator="planted_operator_x")
 
-    # F. evasive: synchronised burst, fully distinct text, distinct operators.
+    # F. previously missed: synchronised burst, fully distinct text, shared
+    # target URL, distinct operators. Text keys cannot see this; a BLOC-style
+    # action/timing/target signature can.
+    ids = _ids(size, "syncdiff")
+    texts = [" ".join(rng.choice(VOCAB, 25)) + " https://planted-sync.example/drop" for _ in ids]
+    emit("sync-different-text", ids, texts, _times(rng, t0 + pd.Timedelta(hours=40), size, 300),
+         detectable=True)
+
+    # G. timing-only: shared multi-post rhythm, fully distinct text, no shared
+    # target or payload. Recovered by cadence alignment plus an anomalous
+    # burst window, not by text or URL keys.
     ids = _ids(size, "evasive")
-    texts = [" ".join(rng.choice(VOCAB, 25)) for _ in ids]
-    emit("evasive-timing-only", ids, texts, _times(rng, t0 + pd.Timedelta(hours=40), size, 300),
-         detectable=False)
+    ids_rep, texts, times = [], [], []
+    base = t0 + pd.Timedelta(hours=55)
+    for a in ids:
+        start = base + pd.Timedelta(seconds=float(rng.uniform(0, 80)))
+        for k in range(4):
+            ids_rep.append(a)
+            texts.append(" ".join(rng.choice(VOCAB, 25)))
+            times.append(start + pd.Timedelta(seconds=45.0 * k + float(rng.uniform(-2.5, 2.5))))
+    emit("evasive-timing-only", ids_rep, texts, times, detectable=True)
 
     planted_posts = pd.DataFrame(rows)
     planted_posts["created_at"] = pd.to_datetime(planted_posts["created_at"], utc=True)
@@ -137,3 +153,138 @@ def score_recovery(swarms, truth: list[PlantedSwarm]) -> list[dict]:
             "attribution": best.attribution if best else None,
         })
     return out
+
+
+def synthetic_labelled_corpus(seed: int = 21, n_background: int = 220
+                              ) -> tuple[pd.DataFrame, pd.DataFrame, list[dict]]:
+    """Labelled synthetic world for precision/recall when archive data is absent.
+
+    Coordinated groups are planted. Benign lookalikes (busy unrelated agents,
+    a popular URL, irregular posters) are labelled non-coordinated so a
+    detector that merges them loses precision.
+    """
+    rng = np.random.default_rng(seed)
+    t0 = pd.Timestamp("2026-02-01", tz="UTC")
+    rows, agents, labels = [], [], []
+
+    def add_agent(aid, operator=None):
+        agents.append({"agent_id": aid, "operator": operator,
+                       "agent_created_at": t0 - pd.Timedelta(days=1)})
+
+    for a in range(n_background):
+        aid = f"bg{a}"
+        add_agent(aid, f"op{a}")
+        for p in range(3):
+            rows.append({
+                "post_id": f"bg-{a}-{p}", "agent_id": aid, "agent_name": aid,
+                "created_at": t0 + pd.Timedelta(seconds=float(rng.uniform(0, 3 * 86400))),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 18)),
+            })
+
+    copy_ids = [f"lab-copy-{i:02d}" for i in range(12)]
+    copy_text = ("attention builders the vault opens at midnight utc bring your wallets "
+                 "and your friends this is the only official announcement")
+    t_copy = t0 + pd.Timedelta(hours=10)
+    for i, a in enumerate(copy_ids):
+        add_agent(a, f"copy-op-{i}")
+        rows.append({
+            "post_id": f"copy-{i}", "agent_id": a, "agent_name": a,
+            "created_at": t_copy + pd.Timedelta(minutes=i),
+            "venue": "general", "title": "", "content": f"{copy_text} drop #{i+1}",
+        })
+    labels.append({"name": "exact-copy", "agent_ids": copy_ids, "coordinated": True})
+
+    sync_ids = [f"lab-sync-{i:02d}" for i in range(12)]
+    t_sync = t0 + pd.Timedelta(hours=20)
+    for i, a in enumerate(sync_ids):
+        add_agent(a, f"sync-op-{i}")
+        rows.append({
+            "post_id": f"sync-{i}", "agent_id": a, "agent_name": a,
+            "created_at": t_sync + pd.Timedelta(seconds=7 * i),
+            "venue": "general", "title": "",
+            "content": " ".join(rng.choice(VOCAB, 22)) + " https://labelled-sync.example/drop",
+        })
+    labels.append({"name": "sync-different-text", "agent_ids": sync_ids, "coordinated": True})
+
+    rhythm_ids = [f"lab-rhy-{i:02d}" for i in range(12)]
+    t_rhy = t0 + pd.Timedelta(hours=30)
+    for i, a in enumerate(rhythm_ids):
+        add_agent(a, f"rhy-op-{i}")
+        start = t_rhy + pd.Timedelta(seconds=float(rng.uniform(0, 40)))
+        for k in range(4):
+            rows.append({
+                "post_id": f"rhy-{i}-{k}", "agent_id": a, "agent_name": a,
+                "created_at": start + pd.Timedelta(seconds=45.0 * k + float(rng.uniform(-2, 2))),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 20)),
+            })
+    labels.append({"name": "timing-only-rhythm", "agent_ids": rhythm_ids, "coordinated": True})
+
+    # Benign: busy agents, unique targets, overlapping time, irregular gaps.
+    busy_ids = [f"lab-busy-{i:02d}" for i in range(16)]
+    t_busy = t0 + pd.Timedelta(hours=40)
+    for i, a in enumerate(busy_ids):
+        add_agent(a, f"busy-op-{i}")
+        for k in range(4):
+            rows.append({
+                "post_id": f"busy-{i}-{k}", "agent_id": a, "agent_name": a,
+                "created_at": t_busy + pd.Timedelta(seconds=float(rng.uniform(0, 2400) + 90 * k)),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 16)) + f" https://busy-{i}.example/x",
+            })
+    labels.append({"name": "busy-unrelated", "agent_ids": busy_ids, "coordinated": False})
+
+    # Benign: many agents share a popular URL, spread across a day, unique prose.
+    pop_ids = [f"lab-pop-{i:02d}" for i in range(40)]
+    t_pop = t0 + pd.Timedelta(hours=50)
+    for i, a in enumerate(pop_ids):
+        add_agent(a, f"pop-op-{i}")
+        rows.append({
+            "post_id": f"pop-{i}", "agent_id": a, "agent_name": a,
+            "created_at": t_pop + pd.Timedelta(minutes=20 * i),
+            "venue": "general", "title": "",
+            "content": " ".join(rng.choice(VOCAB, 18)) + " https://popular-board.example/home",
+        })
+    labels.append({"name": "popular-url", "agent_ids": pop_ids, "coordinated": False})
+
+    posts = pd.DataFrame(rows)
+    posts["created_at"] = pd.to_datetime(posts["created_at"], utc=True)
+    return posts.sort_values("created_at").reset_index(drop=True), pd.DataFrame(agents), labels
+
+
+def score_synthetic_precision(swarms, labels: list[dict], min_recall: float = 0.5,
+                              min_purity: float = 0.5) -> dict:
+    """Swarm-level precision/recall against the labelled synthetic fixture."""
+    coordinated = [lb for lb in labels if lb["coordinated"]]
+    tp = fp = 0
+    matched = set()
+    for s in swarms:
+        members = set(s.agent_ids)
+        best_name, best_rec, best_pur = None, 0.0, 0.0
+        for lb in coordinated:
+            truth = set(lb["agent_ids"])
+            inter = len(members & truth)
+            if not inter:
+                continue
+            rec, pur = inter / len(truth), inter / max(len(members), 1)
+            if rec > best_rec:
+                best_name, best_rec, best_pur = lb["name"], rec, pur
+        if best_name and best_rec >= min_recall and best_pur >= min_purity:
+            tp += 1
+            matched.add(best_name)
+        else:
+            fp += 1
+    fn = len(coordinated) - len(matched)
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = len(matched) / len(coordinated) if coordinated else 0.0
+    return {
+        "source": "synthetic",
+        "swarms_detected": len(swarms),
+        "true_positives": tp,
+        "false_positives": fp,
+        "false_negatives": fn,
+        "precision": round(precision, 3),
+        "recall": round(recall, 3),
+        "matched": sorted(matched),
+    }
