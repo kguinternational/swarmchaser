@@ -291,3 +291,44 @@ def test_two_agent_campaign_does_not_flag_or_heal() -> None:
     assert seen == []
     assert runtime.state.swarms_intercepted == 0
     assert runtime.state.streaming_flag_lead_seconds == []
+
+
+def test_ingest_sla_records_accepted_dropped_and_lag() -> None:
+    runtime = LiveRuntime()
+    good = _campaign()
+    bad = pd.DataFrame(
+        [
+            {
+                "post_id": "bad-1",
+                "agent_id": "bad",
+                "agent_name": "bad",
+                "created_at": None,
+                "venue": "general",
+                "title": "note",
+                "content": "missing timestamp",
+            }
+        ]
+    )
+    mixed = pd.concat([good, bad.dropna(axis=1, how="all")], ignore_index=True)
+    runtime.ingest(mixed)
+    sla = runtime.snapshot()["ingest_sla"]
+    assert sla["events_accepted"] == len(good)
+    assert sla["events_dropped"] == 1
+    assert sla["max_observed_lag_seconds"] is not None
+    assert sla["max_observed_lag_seconds"] >= 0
+
+
+def test_write_operator_report_includes_timeline_and_sla(tmp_path) -> None:
+    runtime = LiveRuntime()
+    _staff(runtime)
+    runtime.ingest(_campaign())
+    json_path = tmp_path / "live_early_warning.json"
+    runtime.write_operator_report(json_path)
+    report = json.loads(json_path.read_text())
+    markdown = json_path.with_suffix(".md").read_text()
+    assert report["flag_timeline"]
+    assert report["flag_timeline"][0]["key"]
+    assert report["ingest_sla"]["events_accepted"] > 0
+    assert "Lead time vs 6h replay" in markdown
+    assert "Ingest SLA" in markdown
+    assert runtime.snapshot()["flag_timeline"]

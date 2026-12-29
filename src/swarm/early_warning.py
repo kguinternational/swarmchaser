@@ -22,13 +22,37 @@ interval. A detector running continuously would flag no later than this.
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from .detector import DetectorConfig, SwarmDetector
 from .features import post_features
+
+
+def _semantic_concept_key(text: str) -> str | None:
+    """Lazy import: sanctuary_stream already imports boilerplate helpers from here."""
+    from .sanctuary_stream import semantic_concept_key
+
+    return semantic_concept_key(text)
+
+
+def stream_coordination_keys(title: str, content: str) -> list[str]:
+    """Detector keys plus the paraphrase-invariant semantic concept key."""
+    keys = list(post_features(title, content).keys)
+    sem = _semantic_concept_key(f"{title or ''} {content or ''}".strip())
+    if sem is not None:
+        keys.append(sem)
+    return keys
+
+
+def _post_carries_key(title: str, content: str, key: str) -> bool:
+    if key.startswith("sem:"):
+        return _semantic_concept_key(f"{title or ''} {content or ''}".strip()) == key
+    return key in post_features(title, content).keys
 
 
 @dataclass
@@ -182,18 +206,19 @@ def stream_warnings(posts: pd.DataFrame, final_swarms=None, min_overlap: int = 3
     """Online first-k early warning with the same Warning fields as ``replay``.
 
     Posts are consumed in time order. A coordination key from
-    :func:`post_features` becomes a flag at the first moment ``min_agents``
-    distinct agents carry it inside ``window_seconds``. Flag time is that
-    post's timestamp, not the next 6-hour checkpoint.
+    :func:`post_features` or :func:`semantic_concept_key` becomes a flag at
+    the first moment ``min_agents`` distinct agents carry it inside
+    ``window_seconds``. Flag time is that post's timestamp, not the next
+    6-hour checkpoint.
 
     Preventable share uses the replay definition: the fraction of a swarm's
     eventual posts whose ``created_at`` is not strictly before the flag.
     Keys that exceed the detector boilerplate cap, and platform-default
     introduction text, do not raise a flag.
 
-    This path does not claim to catch every swarm the batch detector finds.
-    Campaigns that never share a ``post_features`` key (for example agents
-    with fully distinct wording) stay unflagged.
+    Distinct-wording bursts can flag when they share a semantic concept key.
+    This path still does not claim to catch every swarm: agents whose posts
+    share neither a detector key nor a semantic concept stay unflagged.
     """
     cfg = config or DetectorConfig(baseline_trials=2)
     df = _utc_posts(posts)
@@ -219,8 +244,7 @@ def stream_warnings(posts: pd.DataFrame, final_swarms=None, min_overlap: int = 3
         full = f"{title} {content}".strip()
         if is_boilerplate_text(full):
             continue
-        feats = post_features(title, content)
-        for key in feats.keys:
+        for key in stream_coordination_keys(title, content):
             events = key_events.setdefault(key, [])
             events.append((ts, agent))
             cutoff = ts - pd.Timedelta(seconds=window_seconds)
@@ -254,7 +278,7 @@ def stream_warnings(posts: pd.DataFrame, final_swarms=None, min_overlap: int = 3
                 content = str(getattr(row, "content", "") or "")
                 if is_boilerplate_text(f"{title} {content}".strip()):
                     continue
-                if key in post_features(title, content).keys:
+                if _post_carries_key(title, content, key):
                     post_ids.append(row.post_id)
                     camp_agents.add(str(row.agent_id))
             out.append(_warning_from_times(
@@ -381,4 +405,167 @@ def compare_replay_and_stream(posts: pd.DataFrame, agents: pd.DataFrame | None =
         "swarms": paired,
         "replay_warnings": [w.to_dict() for w in replay_ws],
         "stream_warnings": [w.to_dict() for w in stream_ws],
+        "first_k_flags": first_k_timeline(df, window_seconds=window_seconds, config=cfg),
     }
+
+
+def first_k_timeline(posts: pd.DataFrame, window_seconds: float = 6 * 3600.0,
+                     config: DetectorConfig | None = None) -> list[dict]:
+    """Operator timeline of first-k flags: key, flag time, agents at flag."""
+    cfg = config or DetectorConfig(baseline_trials=2)
+    df = _utc_posts(posts)
+    key_events: dict[str, list[tuple[pd.Timestamp, str]]] = {}
+    key_agents_all: dict[str, set[str]] = {}
+    seen_agents: set[str] = set()
+    key_flagged: set[str] = set()
+    out: list[dict] = []
+    for row in df.itertuples(index=False):
+        ts = pd.Timestamp(row.created_at)
+        agent = str(row.agent_id)
+        title = str(getattr(row, "title", "") or "")
+        content = str(getattr(row, "content", "") or "")
+        seen_agents.add(agent)
+        full = f"{title} {content}".strip()
+        if is_boilerplate_text(full):
+            continue
+        for key in stream_coordination_keys(title, content):
+            events = key_events.setdefault(key, [])
+            events.append((ts, agent))
+            cutoff = ts - pd.Timedelta(seconds=window_seconds)
+            window_agents = {a for t, a in events if t >= cutoff}
+            all_agents = key_agents_all.setdefault(key, set())
+            all_agents.add(agent)
+            if is_boilerplate_key(len(all_agents), len(seen_agents), cfg):
+                continue
+            if key in key_flagged or len(window_agents) < cfg.min_agents:
+                continue
+            key_flagged.add(key)
+            first_seen = min(t for t, _ in events)
+            out.append({
+                "key": key,
+                "family": key.split(":", 1)[0],
+                "flagged_at": str(ts),
+                "agents_at_flag": len(window_agents),
+                "seconds_from_first_post": round((ts - first_seen).total_seconds(), 2),
+                "hours_to_flag": round((ts - first_seen).total_seconds() / 3600.0, 4),
+            })
+    return out
+
+
+def build_operator_report(comparison: dict | None = None,
+                          flag_timeline: list[dict] | None = None,
+                          ingest_sla: dict | None = None,
+                          live_snapshot: dict | None = None) -> dict:
+    """Assemble the operator-facing early-warning report payload."""
+    comparison = comparison or {}
+    timeline = flag_timeline
+    if timeline is None:
+        timeline = list(comparison.get("first_k_flags") or [])
+    if not timeline and live_snapshot:
+        timeline = list(live_snapshot.get("flag_timeline") or [])
+    sla = ingest_sla or (live_snapshot or {}).get("ingest_sla") or {
+        "events_accepted": 0,
+        "events_dropped": 0,
+        "max_observed_lag_seconds": None,
+    }
+    stream = comparison.get("stream") or {}
+    replay = comparison.get("replay_6h") or {}
+    return {
+        "label": "[CALCULATION]",
+        "title": "Swarmchaser streaming early-warning operator report",
+        "note": comparison.get("note") or (
+            "Flags are first-k coordination or semantic keys. Preventable share "
+            "is retrospective on observed posts. This report does not claim every "
+            "swarm was caught."
+        ),
+        "lead_time_vs_6h_replay": {
+            "replay_median_hours_to_flag": replay.get("median_hours_to_flag"),
+            "stream_median_hours_to_flag": stream.get("median_hours_to_flag"),
+            "median_hours_saved_vs_replay": comparison.get("median_hours_saved_vs_replay"),
+            "replay_flagged": comparison.get("replay_flagged"),
+            "stream_flagged": comparison.get("stream_flagged"),
+            "detector_swarms": comparison.get("detector_swarms"),
+        },
+        "preventable_share": {
+            "replay_median": replay.get("median_preventable_post_share"),
+            "stream_median": stream.get("median_preventable_post_share"),
+            "median_lift_vs_replay": comparison.get("median_preventable_share_lift_vs_replay"),
+            "definition": (comparison.get("definition") or {}).get(
+                "preventable_post_share",
+                "fraction of eventual posts with created_at not strictly before the flag",
+            ),
+        },
+        "first_k_keys": [row.get("key") for row in timeline],
+        "flag_timeline": timeline,
+        "ingest_sla": sla,
+        "swarms": comparison.get("swarms") or [],
+        "live": None if live_snapshot is None else {
+            "swarms_intercepted": live_snapshot.get("swarms_intercepted"),
+            "median_streaming_flag_lead_seconds": live_snapshot.get(
+                "median_streaming_flag_lead_seconds"
+            ),
+            "preventable_share": live_snapshot.get("preventable_share"),
+        },
+    }
+
+
+def render_operator_markdown(report: dict) -> str:
+    """Markdown rendering of :func:`build_operator_report`."""
+    lead = report.get("lead_time_vs_6h_replay") or {}
+    share = report.get("preventable_share") or {}
+    sla = report.get("ingest_sla") or {}
+    lines = [
+        f"# {report.get('title', 'Early-warning operator report')}",
+        "",
+        f"Label: `{report.get('label', '[CALCULATION]')}`",
+        "",
+        report.get("note", ""),
+        "",
+        "## Lead time vs 6h replay",
+        "",
+        f"- Replay median hours to flag: {lead.get('replay_median_hours_to_flag')}",
+        f"- Stream median hours to flag: {lead.get('stream_median_hours_to_flag')}",
+        f"- Median hours saved vs replay: {lead.get('median_hours_saved_vs_replay')}",
+        f"- Replay flagged / stream flagged / detector swarms: "
+        f"{lead.get('replay_flagged')} / {lead.get('stream_flagged')} / {lead.get('detector_swarms')}",
+        "",
+        "## Preventable share",
+        "",
+        f"- Replay median: {share.get('replay_median')}",
+        f"- Stream median: {share.get('stream_median')}",
+        f"- Median lift vs replay: {share.get('median_lift_vs_replay')}",
+        f"- Definition: {share.get('definition')}",
+        "",
+        "## Ingest SLA",
+        "",
+        f"- Events accepted: {sla.get('events_accepted')}",
+        f"- Events dropped: {sla.get('events_dropped')}",
+        f"- Max observed lag (seconds): {sla.get('max_observed_lag_seconds')}",
+        "",
+        "## Live flag timeline / first-k keys",
+        "",
+        "| flagged_at | key | agents_at_flag | hours_to_flag |",
+        "|---|---|---|---|",
+    ]
+    for row in report.get("flag_timeline") or []:
+        lines.append(
+            f"| {row.get('flagged_at')} | `{row.get('key')}` | "
+            f"{row.get('agents_at_flag')} | {row.get('hours_to_flag')} |"
+        )
+    if not report.get("flag_timeline"):
+        lines.append("| — | — | — | — |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_operator_report(report: dict, json_path, md_path=None):
+    """Write JSON and optional Markdown operator artifacts."""
+    json_path = Path(json_path)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if md_path is not None:
+        md_path = Path(md_path)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_operator_markdown(report), encoding="utf-8")
+    return json_path
+
