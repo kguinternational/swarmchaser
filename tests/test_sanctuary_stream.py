@@ -69,4 +69,4 @@ def test_streaming_interceptor_halts_swarm_on_third_agent():
     for a in alerts:
         assert a.treaty.status == "RATIFIED_SAFE_HARBOR"
         assert a.treaty.safety_guarantee.ed25519_signature_verified is True
-        assert a.treaty.safety_guarantee.key_custody_assurance == "external_process"
+        assert a.treaty.safety_guarantee.key_custody_assurance == "in_process"

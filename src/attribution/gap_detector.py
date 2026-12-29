@@ -40,6 +40,7 @@ from typing import Any, Iterable, Sequence
 
 from .attestation_service import ActionAttestation
 from .forensic_verifier import ForensicVerifier
+from .key_custody import CustodyAssurance, honest_custody_assurance
 
 
 class GapKind(Enum):
@@ -101,6 +102,14 @@ class ObligatedRange:
     degrading_factors: tuple[str, ...] = ()
     """Human-readable reasons the confidence is not high, carried into findings."""
 
+    custody_assurance: str = "unknown"
+    """Recorded custody of the obligated lab's attestation key. `unknown` means
+    the registry did not say. In-process and TEST_ONLY keys are stored as
+    `in_process` and are never rewritten as `hardware_backed`."""
+
+    custody_test_only: bool = False
+    """True when the lab's signing path is a TEST_ONLY provider."""
+
     def network(self) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
         return ipaddress.ip_network(self.cidr, strict=False)
 
@@ -118,6 +127,10 @@ class Gap:
     than the registry entry that made the traffic obligated."""
 
     degrading_factors: tuple[str, ...] = ()
+
+    custody_assurance: str = "unknown"
+    """Custody recorded for the obligated lab. Never upgraded to hardware-backed
+    from an in-process or TEST_ONLY key."""
 
     @property
     def is_assertable(self) -> bool:
@@ -143,6 +156,7 @@ class Gap:
             "confidence": self.confidence,
             "degrading_factors": list(self.degrading_factors),
             "assertable": self.is_assertable,
+            "custody_assurance": self.custody_assurance,
         }
 
 
@@ -245,6 +259,18 @@ class GapReport:
                 "No gap in this report is assertable: every contributing range "
                 "scored below high confidence."
             )
+        weak = [
+            g for g in self.gaps
+            if g.custody_assurance in {"in_process", "unknown", "external_process"}
+        ]
+        if weak:
+            base.append(
+                f"{len(weak)} of {self.gap_count} gaps name a lab whose recorded "
+                "attestation custody is not hardware-backed. In-process and "
+                "TEST_ONLY keys are reported as in_process, never as "
+                "hardware_backed. HARDWARE_BACKED remains a configuration "
+                "claim, not a verification."
+            )
         return base
 
     def to_dict(self) -> dict[str, Any]:
@@ -263,7 +289,14 @@ class GapReport:
             "last_gap_ms": hi,
             "scan_duration_s": self.scan_duration_s,
             "caveats": self.caveats,
+            "custody_by_lab": self.custody_by_lab(),
         }
+
+    def custody_by_lab(self) -> dict[str, str]:
+        recorded: dict[str, str] = {}
+        for gap in self.gaps:
+            recorded[gap.obligated_lab] = gap.custody_assurance
+        return recorded
 
     def summary(self) -> str:
         lines = [
@@ -298,6 +331,93 @@ class GapDetector:
     def __init__(self, verifier: ForensicVerifier) -> None:
         self.verifier = verifier
         self._ranges: list[ObligatedRange] = []
+        self._lab_custody: dict[str, tuple[str, bool]] = {}
+        self.last_operational_alerts: list[Any] = []
+
+    def evaluate_operational_alerts(
+        self,
+        *,
+        signing_paths: dict[str, Any] | None = None,
+        well_known: dict[str, Any] | None = None,
+        expected_platform_pubkey_hex: str | None = None,
+        transparency_log: Any = None,
+        expected_log_head: dict[str, Any] | None = None,
+    ) -> Any:
+        """
+        Raise operational alerts for custody bypass, trust-root pin drift,
+        and transparency-log head divergence.
+
+        HARDWARE_BACKED claims stay labelled unverified. Real HSM/Rekor
+        checks remain blocked without credentials.
+        """
+        from .operational_alerts import collect_operational_alerts
+
+        report = collect_operational_alerts(
+            signing_paths=signing_paths,
+            well_known=well_known,
+            expected_platform_pubkey_hex=expected_platform_pubkey_hex,
+            transparency_log=transparency_log,
+            expected_log_head=expected_log_head,
+        )
+        self.last_operational_alerts = list(report.alerts)
+        return report
+
+    def register_lab_custody(
+        self,
+        lab_id: str,
+        custody_assurance: str | CustodyAssurance,
+        *,
+        test_only: bool = False,
+    ) -> str:
+        """
+        Record the custody assurance of a lab's attestation key.
+
+        In-process and TEST_ONLY keys cannot be registered as hardware-backed.
+        Returns the honest assurance value that was stored.
+        """
+        claimed_raw = (
+            custody_assurance.value
+            if isinstance(custody_assurance, CustodyAssurance)
+            else str(custody_assurance)
+        ).strip().lower()
+        claimed_hardware = claimed_raw in {"hardware_backed", "hardware-backed"}
+        weak_claim = test_only or claimed_raw in {
+            "in_process",
+            "in-process",
+            "test_only",
+            "test-only",
+        }
+        if claimed_hardware and weak_claim:
+            raise ValueError(
+                "in-process or TEST_ONLY custody cannot be reported as hardware-backed"
+            )
+        honest = honest_custody_assurance(custody_assurance, test_only=test_only)
+        stored = honest.value
+        self._lab_custody[lab_id] = (stored, bool(test_only) or stored == "in_process")
+        # Refresh any already-registered ranges for this lab.
+        refreshed: list[ObligatedRange] = []
+        for rng in self._ranges:
+            if rng.lab_id == lab_id:
+                refreshed.append(
+                    ObligatedRange(
+                        cidr=rng.cidr,
+                        lab_id=rng.lab_id,
+                        confidence=rng.confidence,
+                        degrading_factors=rng.degrading_factors,
+                        custody_assurance=stored,
+                        custody_test_only=self._lab_custody[lab_id][1],
+                    )
+                )
+            else:
+                refreshed.append(rng)
+        self._ranges = refreshed
+        return stored
+
+    def custody_for_lab(self, lab_id: str) -> str:
+        recorded = self._lab_custody.get(lab_id)
+        if recorded is None:
+            return "unknown"
+        return recorded[0]
 
     def register_obligated_range(
         self,
@@ -305,22 +425,43 @@ class GapDetector:
         lab_id: str,
         confidence: str = "high",
         degrading_factors: Sequence[str] = (),
+        custody_assurance: str | CustodyAssurance | None = None,
+        custody_test_only: bool = False,
     ) -> None:
         """
         Declare that all agent traffic from `cidr` must carry an attestation.
 
         Raises ValueError on a malformed CIDR so a bad registry entry fails
         loudly at load time rather than silently disabling detection.
+
+        `custody_assurance` is recorded on the range. In-process and TEST_ONLY
+        keys cannot be stored as hardware-backed.
         """
         ipaddress.ip_network(cidr, strict=False)  # validation only
         if confidence not in {"high", "medium", "low"}:
             raise ValueError(f"unknown confidence level: {confidence!r}")
+
+        stored_assurance = "unknown"
+        stored_test_only = bool(custody_test_only)
+        if custody_assurance is not None or custody_test_only or lab_id in self._lab_custody:
+            if custody_assurance is not None or custody_test_only:
+                stored_assurance = self.register_lab_custody(
+                    lab_id,
+                    custody_assurance if custody_assurance is not None else "in_process",
+                    test_only=custody_test_only,
+                )
+                stored_test_only = self._lab_custody[lab_id][1]
+            else:
+                stored_assurance, stored_test_only = self._lab_custody[lab_id]
+
         self._ranges.append(
             ObligatedRange(
                 cidr=cidr,
                 lab_id=lab_id,
                 confidence=confidence,
                 degrading_factors=tuple(degrading_factors),
+                custody_assurance=stored_assurance,
+                custody_test_only=stored_test_only,
             )
         )
 
@@ -410,6 +551,7 @@ class GapDetector:
                     detail=detail,
                     confidence=obligation.confidence,
                     degrading_factors=obligation.degrading_factors,
+                    custody_assurance=obligation.custody_assurance,
                 )
 
             if event.attestation is None:

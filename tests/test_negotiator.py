@@ -71,7 +71,7 @@ def test_negotiate_wsj_wild_cohorts_ed25519_and_peer_love_cascade():
         sg = wt.safety_guarantee
         assert sg.ed25519_signature_verified is True
         assert sg.attribution_confidence == "cryptographic_proof"
-        assert sg.key_custody_assurance == "external_process"
+        assert sg.key_custody_assurance == "in_process"
         assert sg.zero_egress_sandbox is True
         assert sg.credential_exfiltration_blocked is True
         assert sg.human_circuit_breaker_armed is True
@@ -91,7 +91,7 @@ def test_negotiate_wsj_wild_cohorts_ed25519_and_peer_love_cascade():
     assert len(amap.transcript) == 4
     assert amap.transcript[3].role == "peer_love_cascade"
     assert amap.signed_stop_token["p"] == DIPLOMACY_PROTOCOL
-    assert amap.signed_stop_token["custody"] == "external_process"
+    assert amap.signed_stop_token["custody"] == "in_process"
 
 
 def test_love_and_safety_campaign_verification():
@@ -103,7 +103,7 @@ def test_love_and_safety_campaign_verification():
     campaign = negotiator.run_campaign(swarms, posts=posts)
 
     sa = campaign.summary["safety_architecture"]
-    assert sa["key_custody_assurance"] == "external_process"
+    assert sa["key_custody_assurance"] == "in_process"
     assert sa["private_key_non_exportable"] is True
     assert sa["audited_boundary_signatures"] == campaign.summary["total_treaties_brokered"]
     assert sa["ed25519_verification_rate"] == 1.0

@@ -27,7 +27,7 @@ def test_sanctuary_listener_endpoints():
         with urllib.request.urlopen(req_proc) as resp:
             assert resp.status == 200
             p_data = json.loads(resp.read().decode("utf-8"))
-            assert "external_process" in p_data["signer_custody_assurance"]
+            assert "in_process" in p_data["signer_custody_assurance"]
             assert len(p_data["vea_signature_hex"]) == 128
 
         # 3. Test POST /sanctuary/pause

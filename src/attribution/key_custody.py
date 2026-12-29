@@ -16,29 +16,39 @@ What this module does
 ---------------------
 It makes custody an explicit, swappable boundary rather than an implicit
 assumption. `SigningBackend` is the interface; everything above it never sees
-key material. Two implementations ship:
+key material. Implementations:
 
-  InProcessSigningBackend   Key in process memory. Honest about being unsuitable
-                            for production, and says so through
-                            `custody_assurance`.
+  InProcessSigningBackend     Key in process memory. Honest about being unsuitable
+                              for production, and says so through
+                              `custody_assurance`.
 
-  ExternalSigningBackend    Delegates to a callable that performs the signature
-                            elsewhere: an HSM via PKCS#11, a cloud KMS, or a
-                            separate signing daemon. The seam is the point; this
-                            repository does not ship an HSM driver and does not
-                            pretend to.
+  ExternalSigningBackend      Delegates to a callable that performs the signature
+                              elsewhere: an HSM via PKCS#11, a cloud KMS, or a
+                              separate signing daemon. The seam is the point; this
+                              repository does not ship an HSM driver and does not
+                              pretend to.
+
+  LiveCustodySigningBackend   Adapter onto `LiveCustodyProvider` from
+                              `src.swarm.hsm_custody`. The attestation path
+                              requests signatures and public keys only. Private
+                              key bytes never cross this adapter. Production
+                              mode refuses TEST_ONLY and in-process providers.
 
 What this module does not do
 ----------------------------
-No hardware is involved. `ExternalSigningBackend` is a documented integration
+No hardware is involved unless a real HSM/KMS provider is configured behind
+`LiveCustodyProvider`. `ExternalSigningBackend` is a documented integration
 point that has been exercised against a stub, not a validated PKCS#11 binding.
 Anyone reading `CustodyAssurance.HARDWARE_BACKED` should treat it as a claim
 made by whoever configured the backend, not as something this code verified.
 That distinction is the reason the enum exists rather than a boolean.
+SPIRE-style KeyManager custody (non-exportable keys, audited sign) is the
+target; this module reports how close a given backend actually is.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Protocol
@@ -295,6 +305,186 @@ def pkcs11_backend_stub(
         key_id=key_id,
         name="pkcs11_stub",
     )
+
+
+class ProductionAttestationRefused(RuntimeError):
+    """Production attestation refused TEST_ONLY, in-process, or otherwise unsuitable custody."""
+
+
+class KeyExportForbidden(RuntimeError):
+    """Raised if a caller asks a non-exporting backend for private key material."""
+
+
+def ed25519_raw_to_pem(raw: bytes) -> str:
+    """Encode a 32-byte Ed25519 public key as SubjectPublicKeyInfo PEM."""
+    if len(raw) != 32:
+        raise ValueError("Ed25519 public key must be 32 raw bytes")
+    public_key = Ed25519PublicKey.from_public_bytes(raw)
+    return public_key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("utf-8")
+
+
+def current_attestation_mode() -> str:
+    return os.environ.get("SAFE_HARBOR_MODE", "test").strip().lower() or "test"
+
+
+def backend_is_test_only(backend: Any) -> bool:
+    """True when the backend or its wrapped provider is labelled TEST_ONLY."""
+    if bool(getattr(backend, "test_only", False)):
+        return True
+    name = str(getattr(backend, "name", "") or "")
+    if name.startswith("TEST_ONLY") or name.lower() in {"test", "test_only", "test-only"}:
+        return True
+    provider = getattr(backend, "provider", None) or getattr(backend, "_provider", None)
+    if provider is not None and provider is not backend:
+        return backend_is_test_only(provider)
+    return False
+
+
+def honest_custody_assurance(
+    claimed: CustodyAssurance | str | None,
+    *,
+    test_only: bool = False,
+) -> CustodyAssurance:
+    """
+    Never upgrade a weaker custody claim to HARDWARE_BACKED.
+
+    TEST_ONLY and in-process keys stay IN_PROCESS even if a caller labels them
+    hardware-backed. HARDWARE_BACKED remains a configuration assertion.
+    """
+    if isinstance(claimed, CustodyAssurance):
+        assurance = claimed
+    elif claimed is None or str(claimed).strip() == "":
+        assurance = CustodyAssurance.IN_PROCESS
+    else:
+        raw = str(claimed).strip().lower()
+        aliases = {
+            "in_process": CustodyAssurance.IN_PROCESS,
+            "in-process": CustodyAssurance.IN_PROCESS,
+            "test_only": CustodyAssurance.IN_PROCESS,
+            "test-only": CustodyAssurance.IN_PROCESS,
+            "external_process": CustodyAssurance.EXTERNAL_PROCESS,
+            "external-process": CustodyAssurance.EXTERNAL_PROCESS,
+            "hardware_backed": CustodyAssurance.HARDWARE_BACKED,
+            "hardware-backed": CustodyAssurance.HARDWARE_BACKED,
+        }
+        if raw not in aliases:
+            raise ValueError(f"unknown custody assurance: {claimed!r}")
+        assurance = aliases[raw]
+
+    if test_only or assurance is CustodyAssurance.IN_PROCESS:
+        return CustodyAssurance.IN_PROCESS
+    return assurance
+
+
+def require_production_attestation_custody(
+    backend: Any,
+    mode: str | None = None,
+) -> None:
+    """
+    Fail closed in production.
+
+    TEST_ONLY providers, in-process keys, and any backend that is not
+    production-suitable are refused. HARDWARE_BACKED is still a configuration
+    claim; this check does not prove an HSM is present.
+    """
+    resolved = (mode or current_attestation_mode()).strip().lower() or "test"
+    if resolved != "production":
+        return
+
+    assurance = getattr(backend, "custody_assurance", CustodyAssurance.IN_PROCESS)
+    if not isinstance(assurance, CustodyAssurance):
+        try:
+            assurance = honest_custody_assurance(assurance)
+        except ValueError:
+            assurance = CustodyAssurance.IN_PROCESS
+
+    if backend_is_test_only(backend):
+        raise ProductionAttestationRefused(
+            "SAFE_HARBOR_MODE=production refuses TEST_ONLY custody for attestation"
+        )
+    if assurance is CustodyAssurance.IN_PROCESS:
+        raise ProductionAttestationRefused(
+            "SAFE_HARBOR_MODE=production refuses in-process attestation keys"
+        )
+    if not assurance.is_production_suitable:
+        raise ProductionAttestationRefused(
+            "SAFE_HARBOR_MODE=production requires HARDWARE_BACKED custody "
+            "(asserted by configuration, not verified here); "
+            f"got {assurance.value}"
+        )
+
+
+class LiveCustodySigningBackend:
+    """
+    Adapter so ActionAttestationService can sign through LiveCustodyProvider.
+
+    The adapter holds a provider reference and a key id. It never loads,
+    stores, or returns private key bytes. Sign requests are counted so the
+    custody boundary remains observable.
+    """
+
+    def __init__(
+        self,
+        provider: Any,
+        key_id: str,
+        name: str | None = None,
+    ) -> None:
+        if not key_id:
+            raise ValueError("key_id is required")
+        self._provider = provider
+        self.key_id = key_id
+        self.name = name or f"live_custody:{getattr(provider, 'name', 'provider')}"
+        self.test_only = bool(getattr(provider, "test_only", False))
+        self.signature_count = 0
+        raw = provider.public_key_raw(key_id)
+        self._public_pem = ed25519_raw_to_pem(raw)
+
+    @property
+    def provider(self) -> Any:
+        return self._provider
+
+    @property
+    def custody_assurance(self) -> CustodyAssurance:
+        claimed = getattr(self._provider, "custody_assurance", CustodyAssurance.IN_PROCESS)
+        return honest_custody_assurance(claimed, test_only=self.test_only)
+
+    def sign(self, message: bytes) -> bytes:
+        self.signature_count += 1
+        return self._provider.sign(self.key_id, message)
+
+    def public_key_pem(self) -> str:
+        return self._public_pem
+
+    def public_key_raw(self) -> bytes:
+        return self._provider.public_key_raw(self.key_id)
+
+    def custody_report(self) -> CustodyReport:
+        return CustodyReport(
+            assurance=self.custody_assurance,
+            backend_name=self.name,
+            key_id=self.key_id,
+        )
+
+    # No export_private_key_pem / export_private_key: absence is the boundary.
+    # Callers that probe hasattr(..., "export_private_key_pem") must see False.
+
+
+def live_custody_signing_backend(
+    provider: Any | None = None,
+    key_id: str | None = None,
+    mode: str | None = None,
+) -> LiveCustodySigningBackend:
+    """Build an attestation backend from a live custody provider."""
+    from src.swarm.hsm_custody import PLATFORM_KEY_ID, load_live_custody
+
+    resolved_provider = provider if provider is not None else load_live_custody(mode=mode)
+    resolved_key = key_id or PLATFORM_KEY_ID
+    backend = LiveCustodySigningBackend(resolved_provider, resolved_key)
+    require_production_attestation_custody(backend, mode=mode)
+    return backend
 
 
 if __name__ == "__main__":

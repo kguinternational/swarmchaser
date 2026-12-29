@@ -177,6 +177,22 @@ class TestServiceCustodyDefault:
         service = ActionAttestationService("openai", "gpt-4")
         assert not hasattr(service, "private_key")
 
+    def test_production_mode_refuses_default_in_process_keys(self, monkeypatch):
+        from src.attribution.key_custody import ProductionAttestationRefused
+
+        monkeypatch.setenv("SAFE_HARBOR_MODE", "production")
+        with pytest.raises(ProductionAttestationRefused):
+            ActionAttestationService("openai", "gpt-4")
+
+    def test_production_mode_refuses_explicit_in_process_backend(self):
+        from src.attribution.key_custody import ProductionAttestationRefused
+
+        backend = InProcessSigningBackend()
+        with pytest.raises(ProductionAttestationRefused):
+            ActionAttestationService(
+                "openai", "gpt-4", signing_backend=backend, mode="production"
+            )
+
 
 class TestPolicyCalibration:
     """Thresholds must come from an observed baseline, not from the source."""
