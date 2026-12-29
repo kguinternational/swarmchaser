@@ -21,6 +21,10 @@ from .forensic_verifier import (
     AttributionProof,
     AttributionConfidence,
     UnknownSource,
+    pem_from_ed25519_hex,
+    verify_ed25519_hex,
+    verify_platform_signature,
+    verify_well_known_document,
 )
 from .composability_detector import (
     ComposabilityDetector,
@@ -55,7 +59,13 @@ from .key_custody import (
     SigningBackend,
     InProcessSigningBackend,
     ExternalSigningBackend,
+    LiveCustodySigningBackend,
+    ProductionAttestationRefused,
+    KeyExportForbidden,
     pkcs11_backend_stub,
+    live_custody_signing_backend,
+    require_production_attestation_custody,
+    honest_custody_assurance,
 )
 from .policy_calibration import (
     CalibrationReport,
@@ -74,6 +84,10 @@ __all__ = [
     "AttributionProof",
     "AttributionConfidence",
     "UnknownSource",
+    "pem_from_ed25519_hex",
+    "verify_ed25519_hex",
+    "verify_platform_signature",
+    "verify_well_known_document",
     # Gap-based detection (non-cooperative case)
     "GapDetector",
     "GapReport",
@@ -99,7 +113,13 @@ __all__ = [
     "SigningBackend",
     "InProcessSigningBackend",
     "ExternalSigningBackend",
+    "LiveCustodySigningBackend",
+    "ProductionAttestationRefused",
+    "KeyExportForbidden",
     "pkcs11_backend_stub",
+    "live_custody_signing_backend",
+    "require_production_attestation_custody",
+    "honest_custody_assurance",
     # Composition analysis
     "ComposabilityDetector",
     "DecompositionAttack",

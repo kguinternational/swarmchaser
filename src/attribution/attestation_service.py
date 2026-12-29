@@ -67,7 +67,8 @@ class ActionAttestationService:
         lab_id: str,
         model_id: str,
         private_key: Optional[Ed25519PrivateKey] = None,
-        signing_backend: Optional[Any] = None
+        signing_backend: Optional[Any] = None,
+        mode: Optional[str] = None,
     ):
         """
         Initialize attestation service.
@@ -83,18 +84,49 @@ class ActionAttestationService:
                 in-process software key is used, which reports IN_PROCESS
                 custody and is not adequate for attestations intended as
                 evidence. See key_custody for why that distinction matters.
+            mode: Override for SAFE_HARBOR_MODE. Production refuses TEST_ONLY
+                and in-process keys (fail closed).
         """
         self.lab_id = lab_id
         self.model_id = model_id
+        self.mode = mode
         
         if signing_backend is None:
             # Local import: keeps key_custody optional for callers that only
             # verify, and avoids a cycle if custody ever needs attestation types.
             from .key_custody import InProcessSigningBackend
             signing_backend = InProcessSigningBackend(private_key)
+
+        from .key_custody import require_production_attestation_custody
+        require_production_attestation_custody(signing_backend, mode=mode)
         
         self.signing_backend = signing_backend
         self.public_key_pem = signing_backend.public_key_pem()
+
+    @classmethod
+    def from_live_custody(
+        cls,
+        lab_id: str,
+        model_id: str,
+        provider: Any,
+        key_id: str,
+        mode: Optional[str] = None,
+    ) -> "ActionAttestationService":
+        """
+        Sign through a LiveCustodyProvider. The service never sees private keys.
+
+        Production mode refuses TEST_ONLY providers before any attestation is
+        issued.
+        """
+        from .key_custody import LiveCustodySigningBackend
+
+        backend = LiveCustodySigningBackend(provider, key_id)
+        return cls(
+            lab_id=lab_id,
+            model_id=model_id,
+            signing_backend=backend,
+            mode=mode,
+        )
     
     @property
     def custody_assurance(self):
@@ -106,6 +138,18 @@ class ActionAttestationService:
         treating an in-process demo key as if it constrained the operator.
         """
         return self.signing_backend.custody_assurance
+
+    def custody_report(self):
+        """Custody posture of the backend that signs attestations here."""
+        report = getattr(self.signing_backend, "custody_report", None)
+        if callable(report):
+            return report()
+        from .key_custody import CustodyReport
+        return CustodyReport(
+            assurance=self.custody_assurance,
+            backend_name=getattr(self.signing_backend, "name", "unknown"),
+            key_id=getattr(self.signing_backend, "key_id", None),
+        )
     
     def attest_action(
         self,

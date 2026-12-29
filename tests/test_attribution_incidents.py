@@ -482,6 +482,30 @@ class TestAttestationGapDetection:
         assert len(report.caveats) >= 4
         assert "caveats" in report.to_dict()
 
+    def test_gap_records_in_process_custody_and_never_upgrades_it(self, detector):
+        """
+        An obligated lab whose attestation key sits in process memory must be
+        recorded as in_process. The detector must refuse a hardware-backed
+        label for that key.
+        """
+        detector.register_lab_custody("openai", "in_process")
+        report = detector.scan(
+            [
+                ObservedEvent(
+                    source_ip="203.0.113.1",
+                    action_type="wiki_edit",
+                    target="x",
+                    timestamp_ms=0,
+                )
+            ]
+        )
+        assert report.gaps[0].custody_assurance == "in_process"
+        assert report.to_dict()["custody_by_lab"]["openai"] == "in_process"
+        with pytest.raises(ValueError, match="hardware-backed"):
+            detector.register_lab_custody(
+                "openai", "hardware_backed", test_only=True
+            )
+
 
 class TestTimingSignal:
     """

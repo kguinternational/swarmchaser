@@ -101,6 +101,90 @@ class UnknownSource:
         )
 
 
+def pem_from_ed25519_hex(public_key_hex: str) -> str:
+    """Convert a 32-byte Ed25519 public key hex string to PEM."""
+    from .key_custody import ed25519_raw_to_pem
+
+    raw = bytes.fromhex(public_key_hex.strip())
+    return ed25519_raw_to_pem(raw)
+
+
+def verify_ed25519_hex(public_key_hex: str, signature_hex: str, message: bytes) -> bool:
+    """Verify a hex-encoded Ed25519 signature over `message`."""
+    try:
+        public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex.strip()))
+        public_key.verify(bytes.fromhex(signature_hex.strip()), message)
+        return True
+    except Exception:
+        return False
+
+
+def verify_platform_signature(
+    payload: Dict[str, Any],
+    signature_hex: str,
+    public_key_hex: str,
+    *,
+    unsigned_payload: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Check a live-signing platform signature.
+
+    The signed body is `unsigned_payload` when given, otherwise `payload` with
+    common signature fields stripped. Canonical JSON matches live signing
+    (`sort_keys`, compact separators). A valid signature proves the holder of
+    the matching private key signed this body. It does not by itself prove the
+    public key belongs to the claimed platform unless that key was pinned.
+    """
+    from src.swarm.hsm_custody import canonical_json
+
+    body = unsigned_payload
+    if body is None:
+        body = {
+            key: value
+            for key, value in payload.items()
+            if key
+            not in {
+                "platform_signature_hex",
+                "signature_hex",
+                "signature",
+                "platform_pubkey_hex",
+            }
+        }
+    return verify_ed25519_hex(public_key_hex, signature_hex, canonical_json(body))
+
+
+def verify_well_known_document(
+    document: Dict[str, Any],
+    *,
+    expected_platform_pubkey_hex: Optional[str] = None,
+) -> bool:
+    """
+    Verify a `/.well-known/agent-safe-harbor.json` document.
+
+    If `expected_platform_pubkey_hex` is supplied, the advertised platform key
+    must match that pin. Without a pin, this only checks that the document is
+    self-consistent: the included key signed the included body.
+    """
+    pubkey_hex = str(document.get("platform_ed25519_pubkey_hex") or "")
+    signature_hex = str(document.get("platform_signature_hex") or "")
+    if not pubkey_hex or not signature_hex:
+        return False
+    if expected_platform_pubkey_hex is not None:
+        if pubkey_hex.lower() != expected_platform_pubkey_hex.strip().lower():
+            return False
+    unsigned = {
+        key: value
+        for key, value in document.items()
+        if key != "platform_signature_hex"
+    }
+    return verify_platform_signature(
+        document,
+        signature_hex,
+        pubkey_hex,
+        unsigned_payload=unsigned,
+    )
+
+
 class ForensicVerifier:
     """
     Third-party forensic verifier for AI agent actions.
@@ -112,14 +196,21 @@ class ForensicVerifier:
     4. Generate evidence chains for incident reports
     
     Key innovation: Verification requires ONLY the public key, not lab cooperation.
+
+    Sigstore-grade verifiers do not treat an unsigned self-asserted key as
+    trust. `trust_embedded_keys` defaults to True so existing callers keep
+    working; production verifiers should register keys from a signed
+    well-known document or another pinned source and set it False.
     """
     
-    def __init__(self):
+    def __init__(self, trust_embedded_keys: bool = True):
         """Initialize forensic verifier with known lab public keys."""
         # Public key registry (in production, this would be a distributed registry)
         # Labs publish their public keys, platforms cache them
         self.lab_public_keys: Dict[str, Ed25519PublicKey] = {}
         self.verification_cache: Dict[str, AttributionProof] = {}
+        self.trust_embedded_keys = trust_embedded_keys
+        self.platform_public_keys_hex: Dict[str, str] = {}
         
     def register_lab_public_key(self, lab_id: str, public_key_pem: str):
         """
@@ -136,6 +227,75 @@ class ForensicVerifier:
             public_key_pem.encode('utf-8')
         )
         self.lab_public_keys[lab_id] = public_key
+
+    def register_lab_public_key_hex(self, lab_id: str, public_key_hex: str) -> None:
+        """Register a lab key from a 32-byte Ed25519 hex public key."""
+        self.register_lab_public_key(lab_id, pem_from_ed25519_hex(public_key_hex))
+        self.platform_public_keys_hex[lab_id] = public_key_hex.strip().lower()
+
+    def register_from_well_known(
+        self,
+        document: Dict[str, Any],
+        *,
+        expected_platform_pubkey_hex: Optional[str] = None,
+        platform_lab_id: str = "platform-safe-harbor",
+    ) -> Dict[str, str]:
+        """
+        Register platform and negotiator keys from a signed well-known document.
+
+        Raises ValueError if the document signature does not verify, or if a
+        pinned platform key does not match. Unsigned claims in the document
+        are not trusted.
+        """
+        if not verify_well_known_document(
+            document,
+            expected_platform_pubkey_hex=expected_platform_pubkey_hex,
+        ):
+            raise ValueError(
+                "well-known document signature did not verify; unsigned claims "
+                "are not trusted"
+            )
+
+        registered: Dict[str, str] = {}
+        platform_hex = str(document["platform_ed25519_pubkey_hex"]).strip().lower()
+        self.register_lab_public_key_hex(platform_lab_id, platform_hex)
+        registered[platform_lab_id] = platform_hex
+
+        negotiators = document.get("negotiator_ed25519_pubkeys") or {}
+        if isinstance(negotiators, dict):
+            for key_id, pub_hex in negotiators.items():
+                hex_value = str(pub_hex).strip().lower()
+                self.register_lab_public_key_hex(str(key_id), hex_value)
+                registered[str(key_id)] = hex_value
+        return registered
+
+    def verify_platform_payload(
+        self,
+        payload: Dict[str, Any],
+        signature_hex: Optional[str] = None,
+        public_key_hex: Optional[str] = None,
+        *,
+        lab_id: Optional[str] = None,
+    ) -> bool:
+        """Verify a live-signing platform payload against a pinned or supplied key."""
+        sig = signature_hex or str(
+            payload.get("platform_signature_hex")
+            or payload.get("signature_hex")
+            or ""
+        )
+        pub = public_key_hex
+        if pub is None and lab_id is not None:
+            pub = self.platform_public_keys_hex.get(lab_id)
+        if pub is None:
+            pub = str(payload.get("platform_pubkey_hex") or payload.get("platform_ed25519_pubkey_hex") or "")
+            # A key taken from the payload itself is an unsigned claim unless
+            # that lab was already registered from a trusted source.
+            if lab_id is None or lab_id not in self.lab_public_keys:
+                if not self.trust_embedded_keys:
+                    return False
+        if not sig or not pub:
+            return False
+        return verify_platform_signature(payload, sig, pub)
     
     def verify_attestation(
         self,
@@ -167,8 +327,14 @@ class ForensicVerifier:
         if cache_key in self.verification_cache:
             return self.verification_cache[cache_key]
         
-        # Load public key
+        # Load public key. Embedded keys are the attestation's own claim; they
+        # are accepted only when trust_embedded_keys is True (legacy default).
         if attestation.lab_id not in self.lab_public_keys:
+            if not self.trust_embedded_keys:
+                raise ValueError(
+                    f"Lab '{attestation.lab_id}' public key not registered; "
+                    "embedded keys are unsigned claims and are not trusted"
+                )
             # Try loading from attestation's embedded public key
             try:
                 public_key = serialization.load_pem_public_key(
@@ -332,7 +498,8 @@ class ForensicVerifier:
         return {
             "cache_size": len(self.verification_cache),
             "registered_labs": len(self.lab_public_keys),
-            "lab_ids": list(self.lab_public_keys.keys())
+            "lab_ids": list(self.lab_public_keys.keys()),
+            "trust_embedded_keys": self.trust_embedded_keys,
         }
 
 
