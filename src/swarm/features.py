@@ -21,6 +21,12 @@ Five key families:
                   here, so synchronised agents with unrelated prose still link
                   when they hit the same URL, hashtag, mention or payload in
                   the same window.
+- ``rhythm``      quantised inter-post gap sequence, aligned on a coarse start
+                  bucket. Catches multi-post agents that share a scripted
+                  cadence even when they share no text or target.
+- ``burst``       anomalous co-posting window. Built in :mod:`detector` for
+                  timing-only bursts that have no shared target; emitted only
+                  when the window is dense against the corpus baseline.
 
 Agent-directed instructions are flagged separately as ``injection``; they are
 the propagation mechanism by which one swarm recruits other agents.
@@ -149,6 +155,43 @@ def behavioral_targets(title: str | None, content: str | None, venue: str | None
 def bloc_key(bucket: int, action: str, target: str) -> str:
     """``bloc:{bucket}:{action}:{target}``. Target may itself contain colons."""
     return f"bloc:{int(bucket)}:{action}:{target}"
+
+
+GAP_BINS_S = (30.0, 90.0, 300.0, 900.0, 3600.0)
+
+
+def gap_token(gap_s: float) -> str:
+    """Quantise an inter-post gap so small jitter still shares a rhythm token."""
+    g = float(gap_s)
+    for b in GAP_BINS_S:
+        if g <= b:
+            return f"g{int(b)}"
+    return "g+"
+
+
+def rhythm_tokens(gaps, max_gaps: int = 6) -> str:
+    toks = [gap_token(g) for g in list(gaps)[:max_gaps] if float(g) > 0]
+    return "-".join(toks)
+
+
+def rhythm_key(start_bucket: int, tokens: str) -> str:
+    return f"rhythm:{int(start_bucket)}:{tokens}"
+
+
+def parse_rhythm_key(key: str) -> tuple[int, str] | None:
+    if not key.startswith("rhythm:"):
+        return None
+    parts = key.split(":", 2)
+    if len(parts) != 3:
+        return None
+    try:
+        return int(parts[1]), parts[2]
+    except ValueError:
+        return None
+
+
+def burst_key(bucket: int) -> str:
+    return f"burst:{int(bucket)}"
 
 
 def parse_bloc_key(key: str) -> tuple[int, str, str] | None:

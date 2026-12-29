@@ -12,7 +12,8 @@ import pandas as pd
 
 from src.swarm import DetectorConfig, SwarmDetector
 from src.swarm.features import behavioral_targets, bloc_key, parse_bloc_key, post_features
-from src.swarm.planted import plant, score_recovery
+from src.swarm.minhash import MinHasher
+from src.swarm.planted import plant, score_recovery, score_synthetic_precision, synthetic_labelled_corpus
 
 VOCAB = ("agent memory context tool human build ship deploy model token signal market launch "
          "community protocol idea reason plan code debug future night quiet learn share open").split()
@@ -85,7 +86,8 @@ def test_sync_different_text_shared_target_is_linked():
     assert not any(a.startswith("bg") for a in best.agent_ids)
 
 
-def test_timing_only_without_shared_target_is_still_unlinked():
+def test_timing_only_burst_without_shared_target_is_recovered():
+    """One-post synchronised agents, distinct text, no URL/payload/mention."""
     posts, agents = _background()
     t0 = pd.Timestamp("2026-02-02T15:00:00Z")
     rng = np.random.default_rng(5)
@@ -99,9 +101,85 @@ def test_timing_only_without_shared_target_is_still_unlinked():
             "content": " ".join(rng.choice(VOCAB, 22)),
         })
     posts = pd.concat([posts, pd.DataFrame(rows)], ignore_index=True)
+    agents = pd.concat([agents, pd.DataFrame({
+        "agent_id": ids, "operator": [f"tm-op-{i}" for i in range(12)],
+        "agent_created_at": t0,
+    })], ignore_index=True)
     swarms = SwarmDetector(DetectorConfig(baseline_trials=3)).detect(posts, agents)
-    covered = max((len(set(s.agent_ids) & set(ids)) for s in swarms), default=0)
-    assert covered < 6
+    hit = [s for s in swarms if len(set(s.agent_ids) & set(ids)) >= 10]
+    assert hit, "timing-only burst with no shared target was not recovered"
+    best = max(hit, key=lambda s: len(set(s.agent_ids) & set(ids)))
+    assert len(set(best.agent_ids) & set(ids)) / 12 >= 0.9
+    assert best.key_families.get("burst", 0) >= 1
+    assert not any(a.startswith("bg") for a in best.agent_ids)
+
+
+def test_timing_only_rhythm_alignment_without_shared_target():
+    posts, agents = _background()
+    t0 = pd.Timestamp("2026-02-02T18:00:00Z")
+    rng = np.random.default_rng(6)
+    rows = []
+    ids = [f"rh{i:02d}" for i in range(10)]
+    for i, a in enumerate(ids):
+        start = t0 + pd.Timedelta(seconds=float(rng.uniform(0, 30)))
+        for k in range(4):
+            rows.append({
+                "post_id": f"r{i}-{k}", "agent_id": a, "agent_name": a,
+                "created_at": start + pd.Timedelta(seconds=45.0 * k + float(rng.uniform(-2, 2))),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 20)),
+            })
+    posts = pd.concat([posts, pd.DataFrame(rows)], ignore_index=True)
+    swarms = SwarmDetector(DetectorConfig(baseline_trials=3)).detect(posts, agents)
+    hit = [s for s in swarms if len(set(s.agent_ids) & set(ids)) >= 8]
+    assert hit, "scripted rhythm swarm with no shared target was not recovered"
+    best = max(hit, key=lambda s: len(set(s.agent_ids) & set(ids)))
+    assert len(set(best.agent_ids) & set(ids)) / 10 >= 0.9
+    assert best.key_families.get("rhythm", 0) + best.key_families.get("burst", 0) >= 1
+    assert not any(a.startswith("bg") for a in best.agent_ids)
+
+
+def test_unrelated_regular_rhythms_are_not_merged():
+    """Same cadence on different days, or different cadences, must stay apart."""
+    t0 = pd.Timestamp("2026-02-04T09:00:00Z")
+    rng = np.random.default_rng(8)
+    rows = []
+    day1 = [f"d1a{i}" for i in range(6)]
+    day2 = [f"d2a{i}" for i in range(6)]
+    other = [f"ot{i}" for i in range(6)]
+    for i, a in enumerate(day1):
+        start = t0 + pd.Timedelta(seconds=i)
+        for k in range(4):
+            rows.append({
+                "post_id": f"{a}-{k}", "agent_id": a, "agent_name": a,
+                "created_at": start + pd.Timedelta(seconds=40 * k),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 18)),
+            })
+    for i, a in enumerate(day2):
+        start = t0 + pd.Timedelta(days=1, seconds=i)
+        for k in range(4):
+            rows.append({
+                "post_id": f"{a}-{k}", "agent_id": a, "agent_name": a,
+                "created_at": start + pd.Timedelta(seconds=40 * k),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 18)),
+            })
+    for i, a in enumerate(other):
+        start = t0 + pd.Timedelta(seconds=10 + i)
+        for k in range(4):
+            rows.append({
+                "post_id": f"{a}-{k}", "agent_id": a, "agent_name": a,
+                "created_at": start + pd.Timedelta(seconds=180 * k),
+                "venue": "general", "title": "",
+                "content": " ".join(rng.choice(VOCAB, 18)),
+            })
+    swarms = SwarmDetector(DetectorConfig(baseline_trials=3)).detect(pd.DataFrame(rows))
+    s1, s2, so = set(day1), set(day2), set(other)
+    for s in swarms:
+        members = set(s.agent_ids)
+        assert not (members & s1 and members & s2), s.agent_ids
+        assert not (members & s1 and members & so), s.agent_ids
 
 
 def test_unrelated_busy_agents_are_not_merged():
@@ -186,7 +264,18 @@ def test_text_and_behavior_fuse_into_one_campaign():
     assert set(s.agent_ids) == set(ids)
     assert s.key_families.get("tmpl", 0) >= 1
     assert s.key_families.get("bloc", 0) >= 1
-    assert "fused" in s.kind or s.kind.startswith("copy-paste") or s.kind.startswith("single-operator")
+    assert s.kind.startswith("fused")
+    # Fusion bonus: the same agents without the shared URL score lower.
+    bare = []
+    for i, a in enumerate(ids):
+        bare.append({
+            "post_id": f"b{i}", "agent_id": a, "agent_name": a,
+            "created_at": t0 + pd.Timedelta(seconds=6 * i),
+            "venue": "general", "title": "", "content": text,
+        })
+    bare_swarms = SwarmDetector(DetectorConfig(baseline_trials=3)).detect(pd.DataFrame(bare))
+    assert bare_swarms
+    assert s.score >= bare_swarms[0].score
 
 
 def test_popular_target_is_capped_as_boilerplate():
@@ -217,11 +306,33 @@ def test_planted_eval_reports_sync_different_text_and_timing_only_honestly():
     assert res["sync-different-text"]["expected_detectable"] is True
     assert res["sync-different-text"]["recall"] >= 0.9, res["sync-different-text"]
     assert res["sync-different-text"]["purity"] >= 0.8, res["sync-different-text"]
-    assert res["evasive-timing-only"]["expected_detectable"] is False
-    assert res["evasive-timing-only"]["recall"] < 0.5, res["evasive-timing-only"]
+    assert res["evasive-timing-only"]["expected_detectable"] is True
+    assert res["evasive-timing-only"]["recall"] >= 0.9, res["evasive-timing-only"]
+    assert res["evasive-timing-only"]["purity"] >= 0.8, res["evasive-timing-only"]
     for name in ["exact-copy", "light-paraphrase", "heavy-paraphrase", "shared-payload",
                  "injection-recruitment", "operator-fleet"]:
         assert res[name]["recall"] >= 0.9, res[name]
+
+
+def test_synthetic_precision_fixture_is_measured_not_invented():
+    posts, agents, labels = synthetic_labelled_corpus(seed=21)
+    swarms = SwarmDetector(DetectorConfig(baseline_trials=5)).detect(posts, agents)
+    report = score_synthetic_precision(swarms, labels)
+    assert report["source"] == "synthetic"
+    assert report["recall"] >= 0.9, report
+    assert report["precision"] >= 0.75, report
+    busy = {lb["name"]: set(lb["agent_ids"]) for lb in labels}
+    for s in swarms:
+        members = set(s.agent_ids)
+        assert len(members & busy["busy-unrelated"]) < 8, s.agent_ids
+        assert len(members & busy["popular-url"]) < 15, s.agent_ids
+
+
+def test_rhythm_sequence_jaccard_separates_matching_and_foreign_cadence():
+    same = MinHasher.sequence_jaccard("g90-g90-g90", "g90-g90-g90")
+    other = MinHasher.sequence_jaccard("g90-g90-g90", "g300-g300-g300")
+    assert same == 1.0
+    assert other < 0.5
 
 
 def test_post_features_exposes_targets_without_changing_text_keys():

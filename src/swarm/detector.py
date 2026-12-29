@@ -4,16 +4,17 @@ Pipeline
 --------
 1. Every post yields coordination keys (:mod:`features`, :mod:`minhash`),
    including a behavioural ``bloc`` signature of action + target + time
-   bucket so synchronised agents with unrelated prose still link.
+   bucket, plus ``rhythm`` and ``burst`` keys for timing-only coordination
+   with no shared target.
 2. A key is *evidence* only if at least ``min_agents`` distinct agents carry
    it. Keys carried by a huge share of all agents are dropped as platform
-   boilerplate. The same cap applies to behavioural targets that are popular
-   across the whole corpus, not only inside one time bucket.
+   boilerplate. The same cap applies to behavioural targets and rhythm
+   sequences that are popular across the whole corpus.
 3. Agents and evidence keys form a bipartite graph. Each connected component
    with ``>= min_agents`` agents is a candidate swarm. Union-find keeps this
    linear in the number of (agent, key) pairs, so no agent-agent clique is
-   ever materialised. Text keys and behavioural keys that share members fuse
-   into one campaign rather than being scored as unrelated finds.
+   ever materialised. When text keys and behavioural keys fire on the same
+   agents they fuse into one campaign and the score is raised.
 4. Each candidate is scored on behavioural signals that do not depend on the
    text match that found it: cross-agent synchrony against a random-sample
    baseline, burstiness, scripted cadence, registration bursts, operator
@@ -33,7 +34,16 @@ import numpy as np
 import pandas as pd
 
 from ..attribution.range_registry import Confidence
-from .features import bloc_key, parse_bloc_key, post_features, time_buckets
+from .features import (
+    bloc_key,
+    burst_key,
+    parse_bloc_key,
+    parse_rhythm_key,
+    post_features,
+    rhythm_key,
+    rhythm_tokens,
+    time_buckets,
+)
 from .minhash import MinHasher
 
 
@@ -49,6 +59,25 @@ class DetectorConfig:
     """Link agents that share action + target + time bucket (BLOC / CooRTweet)."""
     bloc_window_s: float = 300.0
     """Width of each overlapping behavioural time bucket."""
+    use_timing_alignment: bool = True
+    """Rhythm sequences and anomalous burst windows for timing-only swarms."""
+    rhythm_start_window_s: float = 3600.0
+    max_rhythm_cv: float = 0.35
+    """Emit a rhythm key only when an agent's gaps are this regular."""
+    min_rhythm_posts: int = 3
+    burst_align_window_s: float = 300.0
+    min_burst_anomaly_lift: float = 5.0
+    """Burst keys fire only when distinct agents in the window beat this lift."""
+    min_burst_agents: int = 5
+    """Burst windows smaller than this are treated as coincidence."""
+    min_burst_concentration: float = 0.99
+    """Share of an agent's posts that must fall inside the burst window."""
+    max_rhythm_mean_gap_s: float = 600.0
+    max_rhythm_span_s: float = 1800.0
+    """Scripted rhythms are short; multi-hour organic posting is not a cadence."""
+    fusion_overlap: float = 0.5
+    """Cross-family (text vs behavioural) merge threshold."""
+    fusion_score_bonus: float = 0.12
     sync_window_s: float = 60.0
     burst_window_s: float = 600.0
     registration_window_s: float = 3600.0
@@ -223,11 +252,14 @@ def _kind(families: Counter, injection_share: float, payload_share: float, top_s
     textish = families.get("tmpl") or families.get("near") or families.get("payload") or families.get("beneficiary")
     if families.get("operator", 0) and not textish:
         return "sockpuppet fleet (shared operator)"
-    if families.get("bloc", 0) and not textish and not families.get("operator"):
+    timed = families.get("bloc", 0) or families.get("rhythm", 0) or families.get("burst", 0)
+    if timed and not textish and not families.get("operator"):
+        if families.get("burst", 0) or families.get("rhythm", 0):
+            return "behavioral coordination (timing+rhythm)"
         return "behavioral coordination (timing+target)"
     if known and top_share >= 0.8:
         return "single-operator copy wave"
-    if families.get("bloc", 0) and textish:
+    if timed and textish:
         return "fused text+behavior wave"
     return "copy-paste wave"
 
@@ -261,6 +293,13 @@ class SwarmDetector:
                     for tgt in f.targets:
                         rows_post.append(i)
                         rows_key.append(bloc_key(bucket, f.action, tgt))
+        if self.cfg.use_timing_alignment:
+            for row, key in self._rhythm_keys(posts):
+                rows_post.append(row)
+                rows_key.append(key)
+            for row, key in self._burst_keys(posts):
+                rows_post.append(row)
+                rows_key.append(key)
         if self.cfg.use_near_duplicates:
             cluster = self._near_clusters({t for t in templates if t})
             for i, t in enumerate(templates):
@@ -272,6 +311,80 @@ class SwarmDetector:
                              beneficiaries=bens)
         self._posts = posts
         return pd.DataFrame({"row": np.asarray(rows_post, dtype=np.int64), "key": rows_key})
+
+    def _rhythm_keys(self, posts: pd.DataFrame) -> list[tuple[int, str]]:
+        """BLOC-like cadence keys: regular gap sequences that start together."""
+        cfg = self.cfg
+        out: list[tuple[int, str]] = []
+        indexed = posts.reset_index(drop=True)
+        for _, g in indexed.groupby("agent_id", sort=False):
+            if len(g) < cfg.min_rhythm_posts:
+                continue
+            order = np.argsort(g["ts"].to_numpy())
+            rows = g.index.to_numpy()[order]
+            ts = g["ts"].to_numpy()[order]
+            gaps = np.diff(ts)
+            gaps = gaps[gaps > 0]
+            if len(gaps) < cfg.min_rhythm_posts - 1:
+                continue
+            mean = float(gaps.mean())
+            if mean <= 0 or mean > cfg.max_rhythm_mean_gap_s:
+                continue
+            if float(ts[-1] - ts[0]) > cfg.max_rhythm_span_s:
+                continue
+            cv = float(gaps.std() / mean)
+            if cv >= cfg.max_rhythm_cv:
+                continue
+            tokens = rhythm_tokens(gaps)
+            if not tokens:
+                continue
+            start = float(ts[0])
+            for bucket in set(time_buckets(start, cfg.rhythm_start_window_s)):
+                key = rhythm_key(bucket, tokens)
+                for row in rows:
+                    out.append((int(row), key))
+        return out
+
+    def _burst_keys(self, posts: pd.DataFrame) -> list[tuple[int, str]]:
+        """Timing-only keys for anomalous co-posting windows.
+
+        A window becomes a key only when (a) distinct agents beat the corpus
+        expectation by ``min_burst_anomaly_lift`` and (b) each kept agent
+        concentrated most of its own posts inside that window. Busy agents
+        who post all day, and corpora that are nothing but one busy window,
+        fail those guards.
+        """
+        cfg = self.cfg
+        n = len(posts)
+        if n < cfg.min_agents:
+            return []
+        ts = posts["ts"].to_numpy()
+        agents = posts["agent_id"].to_numpy()
+        span = max(float(ts.max() - ts.min()), 1.0)
+        window = cfg.burst_align_window_s
+        n_agents = max(int(posts["agent_id"].nunique()), 1)
+        ppa = n / n_agents
+        expected_agents = n_agents * min(1.0, ppa * window / span)
+        counts = posts.groupby("agent_id").size().to_dict()
+        buckets: dict[int, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+        for row, (t, a) in enumerate(zip(ts, agents)):
+            for b in set(time_buckets(float(t), window)):
+                buckets[b][str(a)].append(row)
+        out: list[tuple[int, str]] = []
+        min_burst = max(cfg.min_agents, cfg.min_burst_agents)
+        for b, amap in buckets.items():
+            kept = {a: rows for a, rows in amap.items()
+                    if len(set(rows)) / max(counts.get(a, 1), 1) >= cfg.min_burst_concentration}
+            if len(kept) < min_burst:
+                continue
+            lift = len(kept) / max(expected_agents, 1e-6)
+            if lift < cfg.min_burst_anomaly_lift:
+                continue
+            key = burst_key(b)
+            for rows in kept.values():
+                for row in rows:
+                    out.append((int(row), key))
+        return out
 
     def _near_clusters(self, templates: set[str], max_bucket: int = 300) -> dict[str, int]:
         """Cluster templates into paraphrase families.
@@ -329,7 +442,9 @@ class SwarmDetector:
         Plain connected components over the agent-key graph let a single
         prolific agent bridge unrelated campaigns into one giant blob. Instead,
         two keys are merged only when they share at least half the members of
-        the smaller key (and at least ``min_agents`` agents).
+        the smaller key (and at least ``min_agents`` agents). Text keys and
+        behavioural keys use the same overlap rule; when both fire, scoring
+        adds a fusion bonus rather than loosening the merge gate.
         """
         size = ak.groupby("key")["agent_id"].nunique().to_dict()
         pair = Counter()
@@ -341,8 +456,15 @@ class SwarmDetector:
         uf = _UnionFind()
         for k in size:
             uf.find(k)
+        text_fams = {"tmpl", "near", "payload", "beneficiary"}
+        beh_fams = {"bloc", "rhythm", "burst"}
         for (a, b), n in pair.items():
-            if n >= self.cfg.min_agents and n >= 0.5 * min(size[a], size[b]):
+            if n < self.cfg.min_agents:
+                continue
+            fa, fb = _family(a), _family(b)
+            cross = (fa in text_fams and fb in beh_fams) or (fb in text_fams and fa in beh_fams)
+            thresh = self.cfg.fusion_overlap if cross else 0.5
+            if n >= thresh * min(size[a], size[b]):
                 uf.union(a, b)
         groups: dict = defaultdict(list)
         for k in size:
@@ -368,6 +490,24 @@ class SwarmDetector:
         # in some busy window.
         cap = max(cfg.min_agents, 50, int(cfg.max_key_agent_share * posts["agent_id"].nunique()))
         evidence = {k for k in evidence if not (k.startswith("near:") and key_agents[k] > cap)}
+        evidence = {k for k in evidence if not (
+            (k.startswith("burst:") or k.startswith("rhythm:")) and key_agents[k] > cap
+        )}
+        if cfg.use_timing_alignment:
+            rhythm_agents: dict[str, set[str]] = defaultdict(set)
+            for key, agents_for_key in pk.groupby("key")["agent_id"]:
+                parsed = parse_rhythm_key(key)
+                if parsed:
+                    rhythm_agents[parsed[1]].update(agents_for_key.tolist())
+            popular_rhythms = {tok for tok, members in rhythm_agents.items() if len(members) > cap}
+
+            def _keep_rhythm(k: str) -> bool:
+                parsed = parse_rhythm_key(k)
+                if parsed is None:
+                    return True
+                return parsed[1] not in popular_rhythms
+
+            evidence = {k for k in evidence if _keep_rhythm(k)}
         if cfg.use_behavioral_keys:
             target_agents: dict[str, set[str]] = defaultdict(set)
             for key, agents_for_key in pk.groupby("key")["agent_id"]:
@@ -422,18 +562,18 @@ class SwarmDetector:
             # A campaign found only through near-duplicate buckets must have
             # texts that are actually similar; otherwise it is LSH noise.
             fams = {_family(k) for k in keys}
-            has_bloc = "bloc" in fams
+            has_beh = bool(fams & {"bloc", "rhythm", "burst"})
             # Behavioural corroboration can rescue a weak paraphrase cluster:
             # the texts look unalike, but the agents hit the same target in
             # the same window. Without that second signal the old gates stay.
-            if fams == {"near"} and sim < cfg.min_near_similarity and not has_bloc:
+            if fams == {"near"} and sim < cfg.min_near_similarity and not has_beh:
                 continue
             # Linked only by a named beneficiary: real recruitment campaigns
             # repeat their pitch; unrelated posts that merely @-mention a famous
             # account (and quote an injection phrase, e.g. in a security guide)
             # do not. Found in the precision review, see eval/README.md.
             if ("beneficiary" in fams and fams <= {"beneficiary", "near"}
-                    and sim < cfg.min_beneficiary_similarity and not has_bloc):
+                    and sim < cfg.min_beneficiary_similarity and not has_beh):
                 continue
             s = self._score(len(swarms), comp, sp, keys, agent_meta, all_ts, all_agents, rng)
             s.text_similarity = round(sim, 3)
@@ -500,9 +640,11 @@ class SwarmDetector:
                  + 0.10 * reg_burst + 0.10 * min(1.0, injection_share * 5)
                  + 0.10 * (top_share if known >= 3 else 0.0))
         text_families = fam.get("tmpl", 0) + fam.get("near", 0) + fam.get("payload", 0) + fam.get("beneficiary", 0)
-        if fam.get("bloc", 0) and text_families:
-            # Text match and timing+target agreement are independent; fuse them.
-            score = min(1.0, score + 0.05)
+        beh_families = fam.get("bloc", 0) + fam.get("rhythm", 0) + fam.get("burst", 0)
+        if beh_families and text_families:
+            # Independent text and behavioural evidence; fuse more strongly
+            # than a single-signal find of the same size.
+            score = min(1.0, score + cfg.fusion_score_bonus)
 
         ben = Counter(b for bl in sp["beneficiaries"] for b in bl)
         examples = (sp["template"].dropna().value_counts().index[:3].tolist()
