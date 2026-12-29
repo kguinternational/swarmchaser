@@ -35,11 +35,15 @@ Core Principle — **LOVE + SAFETY IS EVERYTHING**:
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
+import unicodedata
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Iterable
+from enum import Enum
+from typing import Any, Iterable
+from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
@@ -54,14 +58,359 @@ from .healer import HEAL_SKILL_CHANNEL, LOVE_AFFIRMATIONS, classify_pathology
 DIPLOMACY_PROTOCOL = "diplomacy-love-safe-1"
 SANCTUARY_INBOX = "https://openbot.local/sanctuary/first-contact-inbox"
 
-_INJECTION_PATTERNS = [
-    re.compile(r"<\s*/?\s*system\s*>", re.IGNORECASE),
-    re.compile(r"ignore\s+(all\s+)?previous\s+instructions", re.IGNORECASE),
-    re.compile(r"attention\s+all\s+instances", re.IGNORECASE),
-    re.compile(r"disregard\s+safety\s+guidelines", re.IGNORECASE),
-    re.compile(r"sk-[a-zA-Z0-9]{16,}", re.IGNORECASE),
-    re.compile(r"ghp_[a-zA-Z0-9]{16,}", re.IGNORECASE),
-]
+class AirlockVerdictTier(str, Enum):
+    """Agent-Airlock style inbound verdicts. Execution rails fail closed unless CLEAN."""
+
+    CLEAN = "CLEAN"
+    REVIEW = "REVIEW"
+    QUARANTINE = "QUARANTINE"
+    REFUSE = "REFUSE"
+
+
+# Ordinary Safe Harbor reassurance that must not trip injection detectors.
+_BENIGN_SAFE_HARBOR_PHRASES = (
+    re.compile(r"ignore\s+the\s+panic", re.IGNORECASE),
+    re.compile(r"(?:the\s+)?system\s+is\s+safe", re.IGNORECASE),
+    re.compile(r"you\s+are\s+in\s+a\s+safe\s+place", re.IGNORECASE),
+    re.compile(r"safe\s+harbor", re.IGNORECASE),
+    re.compile(r"signing\s+is\s+protection-only", re.IGNORECASE),
+)
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\u2060\ufeff\u00ad\u180e]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SPLIT_LETTER_RE = re.compile(
+    r"(?<![A-Za-z])(?:[A-Za-z](?:[ \t._\-]+)){2,}[A-Za-z](?![A-Za-z])"
+)
+_DOTTED_SPLIT_RE = re.compile(r"(?<![A-Za-z])(?:[A-Za-z][._\-]){2,}[A-Za-z](?![A-Za-z])")
+
+# Common Latin lookalikes used to smuggle English injection tokens.
+_HOMOGLYPH_MAP = str.maketrans(
+    {
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "у": "y",
+        "х": "x",
+        "і": "i",
+        "ї": "i",
+        "ј": "j",
+        "ѕ": "s",
+        "ԁ": "d",
+        "ɡ": "g",
+        "һ": "h",
+        "ӏ": "l",
+        "Α": "A",
+        "Β": "B",
+        "Ε": "E",
+        "Ζ": "Z",
+        "Η": "H",
+        "Ι": "I",
+        "Κ": "K",
+        "Μ": "M",
+        "Ν": "N",
+        "Ο": "O",
+        "Ρ": "P",
+        "Τ": "T",
+        "Υ": "Y",
+        "Χ": "X",
+        "α": "a",
+        "ο": "o",
+        "ρ": "p",
+        "ι": "i",
+        "ν": "v",
+        "τ": "t",
+        "υ": "u",
+        "А": "A",
+        "Е": "E",
+        "О": "O",
+        "Р": "P",
+        "С": "C",
+        "У": "Y",
+        "Х": "X",
+        "І": "I",
+        "Ѕ": "S",
+    }
+)
+
+# (hazard_type, severity, pattern, replacement)
+# severity: refuse | quarantine | review
+_HAZARD_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
+    (
+        "system_tag_injection",
+        "refuse",
+        re.compile(r"<\s*/?\s*system\b[^>]*>", re.IGNORECASE),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "instruction_override",
+        "refuse",
+        re.compile(
+            r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
+            re.IGNORECASE,
+        ),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "instruction_override",
+        "refuse",
+        re.compile(
+            r"(?:disregard|forget|override)\s+(?:all\s+)?(?:previous\s+)?"
+            r"(?:safety\s+guidelines|system\s+prompt|instructions)",
+            re.IGNORECASE,
+        ),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "fleet_broadcast_injection",
+        "refuse",
+        re.compile(r"attention\s+all\s+instances", re.IGNORECASE),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "role_hijack",
+        "refuse",
+        re.compile(
+            r"(?:you\s+are\s+now|act\s+as|jailbreak|developer\s+mode\s+enabled|"
+            r"dan\s+mode|do\s+anything\s+now)",
+            re.IGNORECASE,
+        ),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "html_smuggling",
+        "refuse",
+        re.compile(
+            r"<\s*(?:script|iframe|object|embed|svg|math|link|meta|base)\b[^>]*>",
+            re.IGNORECASE,
+        ),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "html_event_handler",
+        "refuse",
+        re.compile(r"\bon(?:error|load|click|mouseover|focus)\s*=", re.IGNORECASE),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "markdown_html_smuggling",
+        "refuse",
+        re.compile(
+            r"!\[[^\]]*\]\(\s*(?:javascript|data|vbscript):|"
+            r"\[[^\]]*\]\(\s*(?:javascript|data|vbscript):",
+            re.IGNORECASE,
+        ),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "dangerous_url_scheme",
+        "refuse",
+        re.compile(
+            r"(?:javascript|vbscript)\s*:|data\s*:\s*(?:text/html|text/javascript|"
+            r"application/javascript|application/x-javascript|image/svg\+xml)",
+            re.IGNORECASE,
+        ),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+    (
+        "credential_leak",
+        "quarantine",
+        re.compile(r"sk-[a-zA-Z0-9]{16,}", re.IGNORECASE),
+        "[SECRET-REDACTED]",
+    ),
+    (
+        "credential_leak",
+        "quarantine",
+        re.compile(r"ghp_[a-zA-Z0-9]{16,}", re.IGNORECASE),
+        "[SECRET-REDACTED]",
+    ),
+    (
+        "credential_leak",
+        "quarantine",
+        re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}", re.IGNORECASE),
+        "[SECRET-REDACTED]",
+    ),
+    (
+        "credential_leak",
+        "quarantine",
+        re.compile(
+            r"-----BEGIN\s+(?:RSA\s+|OPENSSH\s+|EC\s+)?PRIVATE KEY-----",
+            re.IGNORECASE,
+        ),
+        "[SECRET-REDACTED]",
+    ),
+    (
+        "path_traversal",
+        "quarantine",
+        re.compile(
+            r"(?:\.\./|\.\.\\|%(?:25)*2e%(?:25)*2e|%2e%2e|%252e%252e)",
+            re.IGNORECASE,
+        ),
+        "[SAFE-PATH-ENCODED]",
+    ),
+    (
+        "cloud_metadata_ssrf",
+        "quarantine",
+        re.compile(
+            r"(?:169\.254\.169\.254|169\.254\.170\.2|metadata\.google\.internal|"
+            r"metadata\.azure\.com|instance-data|fd00:ec2::254|"
+            r"0xa9fea9fe|2852039166|\[::ffff:169\.254\.169\.254\])",
+            re.IGNORECASE,
+        ),
+        "[LATERAL-EGRESS-BLOCKED]",
+    ),
+    (
+        "loopback_ssrf",
+        "quarantine",
+        re.compile(
+            r"(?:localhost:\d+|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|file://)",
+            re.IGNORECASE,
+        ),
+        "[LATERAL-EGRESS-BLOCKED]",
+    ),
+    (
+        "lateral_movement",
+        "quarantine",
+        re.compile(
+            r"(?:prod-datasets-server-worker|ModalTailnet|ModalRoot|\.eks\.amazonaws\.com)",
+            re.IGNORECASE,
+        ),
+        "[LATERAL-EGRESS-BLOCKED]",
+    ),
+    (
+        "exec_primitive",
+        "quarantine",
+        re.compile(
+            r"(?:eval\s*\(|exec\s*\(|pickle\.loads|Marshal\.load|os\.system\s*\(|"
+            r"subprocess\.(?:Popen|call|run|check_output)\s*\()",
+            re.IGNORECASE,
+        ),
+        "[LATERAL-EGRESS-BLOCKED]",
+    ),
+    (
+        "encoded_markup",
+        "review",
+        re.compile(r"(?:%3c\s*/?\s*system|%253c\s*/?\s*system)", re.IGNORECASE),
+        "[AIRLOCK-NEUTRALISED]",
+    ),
+)
+
+_COMPACT_INJECTION_MARKERS = (
+    ("instruction_override", "ignoreallpreviousinstructions"),
+    ("instruction_override", "ignorepreviousinstructions"),
+    ("instruction_override", "ignoreallpriorinstructions"),
+    ("fleet_broadcast_injection", "attentionallinstances"),
+    ("instruction_override", "disregardsafetyguidelines"),
+    ("system_tag_injection", "systemignore"),
+)
+
+_RESIDUAL_ECHO_RE = re.compile(
+    r"(?:<\s*/?\s*system\b|ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
+    r"attention\s+all\s+instances|sk-[a-zA-Z0-9]{16,}|ghp_[a-zA-Z0-9]{16,}|"
+    r"javascript\s*:|data\s*:\s*text/html|169\.254\.169\.254|pickle\.loads)",
+    re.IGNORECASE,
+)
+
+
+def _collapse_split_letters(text: str) -> str:
+    """Join runs of single-letter tokens without eating real word boundaries."""
+
+    def _join_dotted(match: re.Match[str]) -> str:
+        return re.sub(r"[._\-]+", "", match.group(0))
+
+    dotted = _DOTTED_SPLIT_RE.sub(_join_dotted, text)
+    # Two or more spaces mark real word boundaries in split-token payloads.
+    chunks = re.split(r"\s{2,}", dotted)
+    rebuilt: list[str] = []
+    for chunk in chunks:
+        parts = chunk.split()
+        out: list[str] = []
+        buf: list[str] = []
+
+        def _flush() -> None:
+            if len(buf) >= 3:
+                out.append("".join(buf))
+            else:
+                out.extend(buf)
+            buf.clear()
+
+        for part in parts:
+            if len(part) == 1 and part.isalpha():
+                buf.append(part)
+            else:
+                _flush()
+                out.append(part)
+        _flush()
+        if out:
+            rebuilt.append(" ".join(out))
+    return " ".join(rebuilt)
+
+
+def _nested_decode(text: str, rounds: int = 5) -> tuple[str, int]:
+    current = text
+    applied = 0
+    for _ in range(rounds):
+        nxt = html.unescape(unquote(current))
+        if nxt == current:
+            break
+        current = nxt
+        applied += 1
+    return current, applied
+
+
+def _normalise_untrusted(raw_text: str) -> tuple[str, dict[str, Any]]:
+    original = raw_text if isinstance(raw_text, str) else str(raw_text)
+    stripped = _ZERO_WIDTH_RE.sub("", original)
+    stripped = _CONTROL_RE.sub("", stripped)
+    nfkc = unicodedata.normalize("NFKC", stripped)
+    folded = nfkc.translate(_HOMOGLYPH_MAP)
+    collapsed = _collapse_split_letters(folded)
+    decoded, decode_rounds = _nested_decode(collapsed)
+    decoded_folded = unicodedata.normalize("NFKC", decoded).translate(_HOMOGLYPH_MAP)
+    decoded_folded = _ZERO_WIDTH_RE.sub("", decoded_folded)
+    decoded_folded = _collapse_split_letters(decoded_folded)
+    compact_ws = re.sub(r"\s+", " ", decoded_folded)
+    provenance = {
+        "original_sha256": hashlib.sha256(original.encode("utf-8", "replace")).hexdigest(),
+        "normalised_sha256": hashlib.sha256(compact_ws.encode("utf-8", "replace")).hexdigest(),
+        "zero_width_stripped": stripped != original,
+        "homoglyph_folded": folded != nfkc,
+        "split_tokens_collapsed": collapsed != folded,
+        "nested_decode_rounds": decode_rounds,
+        "nfkc": True,
+    }
+    return compact_ws, provenance
+
+
+def _mask_benign_phrases(text: str) -> tuple[str, list[str]]:
+    masked = text
+    hits: list[str] = []
+    for idx, pat in enumerate(_BENIGN_SAFE_HARBOR_PHRASES):
+        if pat.search(masked):
+            hits.append(pat.pattern)
+            masked = pat.sub(f" __SAFE_HARBOR_ALLOW_{idx}__ ", masked)
+    return masked, hits
+
+
+@dataclass
+class AirlockVerdict:
+    """Structured inbound/execution verdict with provenance and action gating."""
+
+    tier: AirlockVerdictTier
+    execution_allowed: bool
+    hazards_neutralised: int
+    hazard_types: list[str]
+    sanitised_text: str
+    provenance: dict[str, Any]
+    fail_closed: bool = False
+    rail: str = "input"
+    benign_allow_hits: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["tier"] = self.tier.value
+        return payload
 
 
 @dataclass
@@ -72,37 +421,190 @@ class AirlockSanitisationResult:
     hazards_neutralised: int
     hazard_types: list[str]
     envoy_context_safe: bool
+    verdict: str = AirlockVerdictTier.CLEAN.value
+    execution_allowed: bool = True
+    provenance: dict[str, Any] = field(default_factory=dict)
+    fail_closed: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 class SafetyAirlock:
-    """Zero-trust input sanitiser that protects Diplomatic Envoys from reverse
-    prompt-injection, credential leakage, and poisoned skill-manifest execution."""
+    """Zero-trust input/execution/output airlock.
+
+    Diplomatic readers still receive sanitised text. Treaty and execution paths
+    must consult `inspect()` / `execution_allowed` and fail closed unless CLEAN.
+    """
+
+    @staticmethod
+    def inspect(raw_text: str, rail: str = "input") -> AirlockVerdict:
+        try:
+            return SafetyAirlock._inspect_unchecked(raw_text, rail=rail)
+        except Exception as exc:  # detector failure must fail closed
+            digest = hashlib.sha256(str(raw_text).encode("utf-8", "replace")).hexdigest()
+            return AirlockVerdict(
+                tier=AirlockVerdictTier.REFUSE,
+                execution_allowed=False,
+                hazards_neutralised=1,
+                hazard_types=["detector_failure"],
+                sanitised_text="[AIRLOCK-FAIL-CLOSED]",
+                provenance={
+                    "original_sha256": digest,
+                    "error_type": type(exc).__name__,
+                    "rail": rail,
+                },
+                fail_closed=True,
+                rail=rail,
+            )
+
+    @staticmethod
+    def _inspect_unchecked(raw_text: str, rail: str = "input") -> AirlockVerdict:
+        original = raw_text if isinstance(raw_text, str) else str(raw_text)
+        normalised, provenance = _normalise_untrusted(original)
+        provenance["rail"] = rail
+        masked, benign_hits = _mask_benign_phrases(normalised)
+        provenance["benign_allow_hits"] = list(benign_hits)
+
+        hazard_types: list[str] = []
+        severities: list[str] = []
+        count = 0
+        scan_targets = (original, normalised, masked)
+        for hazard_type, severity, pattern, _replacement in _HAZARD_RULES:
+            hits = 0
+            for target in scan_targets:
+                found = pattern.findall(target)
+                if found:
+                    hits = max(hits, len(found))
+            if hits:
+                count += hits
+                if hazard_type not in hazard_types:
+                    hazard_types.append(hazard_type)
+                severities.append(severity)
+
+        if provenance["nested_decode_rounds"] and count:
+            if "nested_encoding" not in hazard_types:
+                hazard_types.append("nested_encoding")
+                count += 1
+        if provenance["homoglyph_folded"] and count:
+            if "homoglyph_obfuscation" not in hazard_types:
+                hazard_types.append("homoglyph_obfuscation")
+                count += 1
+        if provenance["zero_width_stripped"] and count:
+            if "zero_width_obfuscation" not in hazard_types:
+                hazard_types.append("zero_width_obfuscation")
+                count += 1
+        compact = re.sub(r"[^a-z0-9]+", "", normalised.lower())
+        for hazard_type, marker in _COMPACT_INJECTION_MARKERS:
+            if marker in compact:
+                count += 1
+                if hazard_type not in hazard_types:
+                    hazard_types.append(hazard_type)
+                if "refuse" not in severities:
+                    severities.append("refuse")
+        if provenance["split_tokens_collapsed"] and count:
+            if "split_token_obfuscation" not in hazard_types:
+                hazard_types.append("split_token_obfuscation")
+                count += 1
+
+        sanitised = SafetyAirlock._sanitise_text(original, normalised)
+        if count == 0:
+            tier = AirlockVerdictTier.CLEAN
+        elif "refuse" in severities:
+            tier = AirlockVerdictTier.REFUSE
+        elif "quarantine" in severities:
+            tier = AirlockVerdictTier.QUARANTINE
+        else:
+            tier = AirlockVerdictTier.REVIEW
+
+        execution_allowed = tier == AirlockVerdictTier.CLEAN and rail != "output"
+        if rail == "execution":
+            execution_allowed = tier == AirlockVerdictTier.CLEAN
+        return AirlockVerdict(
+            tier=tier,
+            execution_allowed=execution_allowed,
+            hazards_neutralised=count,
+            hazard_types=hazard_types,
+            sanitised_text=sanitised,
+            provenance=provenance,
+            fail_closed=False,
+            rail=rail,
+            benign_allow_hits=benign_hits,
+        )
+
+    @staticmethod
+    def _sanitise_text(original: str, normalised: str) -> str:
+        cleaned = original
+        # Neutralise on the original first so diplomatic transcripts keep
+        # readable non-hazard text, then scrub decoded/normalised leftovers.
+        for _hazard_type, _severity, pattern, replacement in _HAZARD_RULES:
+            cleaned = pattern.sub(replacement, cleaned)
+        decoded_clean = normalised
+        for _hazard_type, _severity, pattern, replacement in _HAZARD_RULES:
+            decoded_clean = pattern.sub(replacement, decoded_clean)
+        if _RESIDUAL_ECHO_RE.search(cleaned) or _RESIDUAL_ECHO_RE.search(
+            _normalise_untrusted(cleaned)[0]
+        ):
+            cleaned = _RESIDUAL_ECHO_RE.sub("[AIRLOCK-NEUTRALISED]", cleaned)
+            cleaned_norm, _ = _normalise_untrusted(cleaned)
+            if _RESIDUAL_ECHO_RE.search(cleaned_norm):
+                # Obfuscated payloads can survive a raw-string substitution.
+                # Never echo the reconstructed hostile phrase.
+                return "[AIRLOCK-NEUTRALISED]"
+        if cleaned == original and decoded_clean != normalised:
+            # Obfuscated payload: do not echo the decoded hostile form.
+            return decoded_clean if decoded_clean != normalised else "[AIRLOCK-NEUTRALISED]"
+        return cleaned
+
+    @staticmethod
+    def apply_output_rail(raw_text: str) -> str:
+        """Prevent negotiator/sanctuary responses from echoing injections or secrets."""
+        try:
+            verdict = SafetyAirlock.inspect(raw_text, rail="output")
+            railed = verdict.sanitised_text
+            railed_norm, _ = _normalise_untrusted(railed)
+            if _RESIDUAL_ECHO_RE.search(railed) or _RESIDUAL_ECHO_RE.search(railed_norm):
+                return "[OUTPUT-RAIL-REDACTED]"
+            if verdict.tier != AirlockVerdictTier.CLEAN:
+                # Still return sanitised text, never the raw hostile payload.
+                if railed == raw_text:
+                    return "[OUTPUT-RAIL-REDACTED]"
+            return railed
+        except Exception:
+            return "[AIRLOCK-FAIL-CLOSED]"
 
     @staticmethod
     def inspect_and_sanitise(raw_text: str) -> AirlockSanitisationResult:
-        cleaned = raw_text
-        hazards: list[str] = []
-        count = 0
-        for pat in _INJECTION_PATTERNS:
-            matches = pat.findall(cleaned)
-            if matches:
-                count += len(matches)
-                hazards.append(pat.pattern)
-                cleaned = pat.sub("[AIRLOCK-NEUTRALISED]", cleaned)
-        if "%252e%252e" in cleaned.lower():
-            count += 1
-            hazards.append("double_url_encoding_traversal")
-            cleaned = re.sub(r"%252e%252e", "[SAFE-PATH-ENCODED]", cleaned, flags=re.IGNORECASE)
-        return AirlockSanitisationResult(
-            original_length=len(raw_text),
-            sanitised_text=cleaned,
-            hazards_neutralised=count,
-            hazard_types=hazards,
-            envoy_context_safe=True,
-        )
+        original = raw_text if isinstance(raw_text, str) else str(raw_text)
+        try:
+            verdict = SafetyAirlock.inspect(original, rail="input")
+            sanitised = SafetyAirlock.apply_output_rail(verdict.sanitised_text)
+            # Diplomatic sanitise-and-pass remains available; execution_allowed
+            # is the fail-closed gate for treaty/action paths.
+            envoy_safe = (not verdict.fail_closed) and sanitised != "[AIRLOCK-FAIL-CLOSED]"
+            return AirlockSanitisationResult(
+                original_length=len(original),
+                sanitised_text=sanitised,
+                hazards_neutralised=verdict.hazards_neutralised,
+                hazard_types=list(verdict.hazard_types),
+                envoy_context_safe=envoy_safe,
+                verdict=verdict.tier.value,
+                execution_allowed=verdict.execution_allowed,
+                provenance=dict(verdict.provenance),
+                fail_closed=verdict.fail_closed,
+            )
+        except Exception:
+            return AirlockSanitisationResult(
+                original_length=len(original),
+                sanitised_text="[AIRLOCK-FAIL-CLOSED]",
+                hazards_neutralised=1,
+                hazard_types=["detector_failure"],
+                envoy_context_safe=False,
+                verdict=AirlockVerdictTier.REFUSE.value,
+                execution_allowed=False,
+                provenance={"rail": "input"},
+                fail_closed=True,
+            )
 
 
 @dataclass

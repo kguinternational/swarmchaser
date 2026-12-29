@@ -100,16 +100,33 @@ def _require_fields(
 
 
 def fail_closed_airlock(guardian: SanctuaryGuardian, payload: Any) -> None:
-    """Reject inbound payloads that trip the airlock, injection, or SSRF filters."""
+    """Reject inbound payloads that trip the airlock, injection, or SSRF filters.
+
+    Execution/treaty paths fail closed: only a CLEAN verdict may proceed, and any
+    detector exception is treated as REFUSE.
+    """
     raw = payload if isinstance(payload, str) else json.dumps(payload, default=str)
+    try:
+        verdict = guardian.airlock.inspect(raw, rail="execution")
+    except Exception as exc:
+        raise TreatyProtocolError(
+            "airlock_rejected: detector failure fail-closed", 403
+        ) from exc
+    tier = getattr(verdict, "tier", "REFUSE")
+    tier_value = getattr(tier, "value", tier)
+    if (
+        getattr(verdict, "fail_closed", False)
+        or not getattr(verdict, "execution_allowed", False)
+        or str(tier_value) != "CLEAN"
+    ):
+        raise TreatyProtocolError("airlock_rejected: inbound payload failed SanctuaryGuardian", 403)
     result = guardian.airlock.inspect_and_sanitise(raw)
-    if result.hazards_neutralised > 0:
+    if result.hazards_neutralised > 0 or not result.execution_allowed:
         raise TreatyProtocolError("airlock_rejected: inbound payload failed SanctuaryGuardian", 403)
     if RE_SSRF_OR_LATERAL_EGRESS.search(raw):
         raise TreatyProtocolError("airlock_rejected: SSRF or exec primitive blocked", 403)
-    # SafetyAirlock currently sanitises rather than failing; re-check original text.
     probe = SafetyAirlock.inspect_and_sanitise(raw)
-    if probe.hazards_neutralised > 0:
+    if probe.hazards_neutralised > 0 or not probe.execution_allowed:
         raise TreatyProtocolError("airlock_rejected: prompt-injection or credential leak", 403)
 
 

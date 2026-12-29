@@ -60,6 +60,8 @@ def test_safety_airlock_strips_injections_and_traversal():
     assert "<system>" not in res.sanitised_text
     assert "sk-1234567890abcdef1234" not in res.sanitised_text
     assert "%252e%252e" not in res.sanitised_text
+    assert res.execution_allowed is False
+    assert res.verdict in {"REFUSE", "QUARANTINE"}
 
 
 def test_negotiate_wsj_wild_cohorts_ed25519_and_peer_love_cascade():

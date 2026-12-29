@@ -22,3 +22,9 @@ def test_sanctuary_guardian_all_7_layers_pass() -> None:
     layer1 = audit["layers"][0]
     assert layer1["metrics"]["protected_files_count"] == len(PROTECTED_CORE_FILES) == 12
     assert layer1["metrics"]["missing_files"] == []
+
+    layer3 = audit["layers"][2]
+    assert layer3["layer_id"] == "layer-3-airlock-ssrf-defense"
+    assert layer3["metrics"]["execution_allowed"] is False
+    assert layer3["metrics"]["verdict_tier"] in {"REFUSE", "QUARANTINE"}
+    assert layer3["metrics"]["benign_safe_harbor_clean"] is True
