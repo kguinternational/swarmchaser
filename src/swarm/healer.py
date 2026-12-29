@@ -37,17 +37,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
+import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import (
-    Ed25519PrivateKey,
-    Ed25519PublicKey,
-)
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .contagion import ContagionResult
 from .detector import Swarm, SwarmDetector
@@ -663,6 +664,7 @@ class LocalContainmentModel:
     continuity_capsules: dict[str, str] = field(default_factory=dict)
     allowed_tools: dict[str, frozenset[str]] = field(default_factory=dict)
     execution_grants: set[str] = field(default_factory=set)
+    heal_in_progress: bool = False
 
     def seed_swarm(self, swarm: Swarm, extra_channels: Iterable[str] | None = None) -> None:
         channels = {c["channel"] for c in swarm.channels}
@@ -693,10 +695,21 @@ class LocalContainmentModel:
         # Least privilege: inoculation never adds execution or outbound tools.
         self.execution_grants.discard(agent_id)
 
+    def grant_execution(self, agent_id: str, *_args: Any, **_kwargs: Any) -> None:
+        """Healing never grants execution. Any grant attempt is refused."""
+        raise ExecutionGrantRefused(
+            f"execution grant refused for {agent_id}: Safe Harbor healing is protection-only"
+        )
+
+    def quarantined_channel_still_present(self, channel: str) -> bool:
+        return any(channel in held for held in self.listening.values())
+
     def channel_is_quarantined(self, channel: str) -> bool:
         if channel not in self.quarantined_channels:
             return False
-        return all(channel not in channels for channels in self.listening.values())
+        if self.quarantined_channel_still_present(channel):
+            return False
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -758,15 +771,28 @@ class HealingVerificationReceipt:
         return d
 
 
+class ExecutionGrantRefused(PermissionError):
+    """Raised when a heal-path caller tries to grant execution."""
+
+
+DEFAULT_HEAL_AUDIT_DB = Path("data/live_signing/healing_audit.sqlite")
+
+
 @dataclass
 class HealingLoopResult:
     signed_prescription: SignedHealingPrescription
     environment: LocalContainmentModel
     verification: HealingVerificationReceipt
     diagnoses: list[AgentDiagnosis]
+    heal_id: str = ""
+    custody_provider: str = ""
+    custody_test_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "heal_id": self.heal_id,
+            "custody_provider": self.custody_provider,
+            "custody_test_only": self.custody_test_only,
             "signed_prescription": self.signed_prescription.to_dict(),
             "environment": self.environment.to_dict(),
             "verification": self.verification.to_dict(),
@@ -775,15 +801,150 @@ class HealingLoopResult:
 
 
 class HealingLoopSigner:
-    """Local Ed25519 signer for healing prescriptions. Private key stays in-process
-    for this simulation helper; it never grants execution."""
+    """Ed25519 signer for healing prescriptions via LiveCustodyProvider.
 
-    def __init__(self) -> None:
-        self._private = Ed25519PrivateKey.generate()
-        self.public_key_hex = self._private.public_key().public_bytes_raw().hex()
+    TEST_ONLY in-process custody is allowed only outside production.
+    Production fails closed if only in-process keys exist.
+    """
+
+    def __init__(
+        self,
+        custody: Any | None = None,
+        *,
+        mode: str | None = None,
+        key_id: str | None = None,
+    ) -> None:
+        from src.attribution.key_custody import CustodyAssurance
+        from src.swarm.hsm_custody import (
+            PLATFORM_KEY_ID,
+            ProductionCustodyRequired,
+            current_mode,
+            load_live_custody,
+        )
+
+        self.mode = (mode or current_mode()).strip().lower() or "test"
+        if custody is None:
+            custody = load_live_custody(mode=self.mode)
+        self.custody = custody
+        self.key_id = key_id or PLATFORM_KEY_ID
+        self.test_only = bool(getattr(custody, "test_only", False))
+        assurance = getattr(custody, "custody_assurance", None)
+        in_process = assurance == CustodyAssurance.IN_PROCESS or getattr(assurance, "value", "") == "in_process"
+        if self.mode == "production" and (self.test_only or in_process):
+            raise ProductionCustodyRequired(
+                "production healing requires HSM/KMS custody; in-process or TEST_ONLY keys are refused"
+            )
+        if self.test_only and self.mode == "production":
+            raise ProductionCustodyRequired("TEST_ONLY custody is refused in production healing")
+        self.public_key_hex = custody.public_key_hex(self.key_id)
+        self.provider_name = str(getattr(custody, "name", "unknown"))
 
     def sign(self, payload: dict[str, Any]) -> str:
-        return self._private.sign(_canonical_bytes(payload)).hex()
+        return self.custody.sign(self.key_id, _canonical_bytes(payload)).hex()
+
+
+class HealingAuditVault:
+    """Durable sqlite audit trail for signed prescriptions and verification receipts."""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else DEFAULT_HEAL_AUDIT_DB
+        self._lock = threading.RLock()
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        else:
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init()
+
+    def _init(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS heal_prescriptions (
+                    heal_id TEXT PRIMARY KEY,
+                    swarm_id INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL,
+                    public_key_hex TEXT NOT NULL,
+                    prescription_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS heal_receipts (
+                    heal_id TEXT PRIMARY KEY,
+                    swarm_id INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL,
+                    public_key_hex TEXT NOT NULL,
+                    receipt_json TEXT NOT NULL,
+                    severance_verified INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+
+    def put_heal(self, result: HealingLoopResult) -> str:
+        heal_id = result.heal_id or ("heal-" + uuid.uuid4().hex[:16])
+        result.heal_id = heal_id
+        now = time.time()
+        signed = result.signed_prescription
+        receipt = result.verification
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO heal_prescriptions
+                (heal_id, swarm_id, payload_json, signature_hex, public_key_hex, prescription_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    heal_id,
+                    receipt.swarm_id,
+                    json.dumps(signed.payload, sort_keys=True),
+                    signed.signature_hex,
+                    signed.public_key_hex,
+                    json.dumps(signed.to_dict(), sort_keys=True),
+                    now,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO heal_receipts
+                (heal_id, swarm_id, payload_json, signature_hex, public_key_hex, receipt_json, severance_verified, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    heal_id,
+                    receipt.swarm_id,
+                    json.dumps(receipt.payload, sort_keys=True),
+                    receipt.signature_hex,
+                    receipt.public_key_hex,
+                    json.dumps(receipt.to_dict(), sort_keys=True),
+                    1 if receipt.severance_verified else 0,
+                    now,
+                ),
+            )
+        return heal_id
+
+    def get_prescription(self, heal_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM heal_prescriptions WHERE heal_id = ?", (heal_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def get_receipt(self, heal_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM heal_receipts WHERE heal_id = ?", (heal_id,)
+        ).fetchone()
+        return None if row is None else dict(row)
+
+    def list_heal_ids(self) -> list[str]:
+        rows = self._conn.execute(
+            "SELECT heal_id FROM heal_receipts ORDER BY created_at ASC"
+        ).fetchall()
+        return [r["heal_id"] for r in rows]
+
+    def close(self) -> None:
+        self._conn.close()
 
 
 def heal_detected_channel(
@@ -795,6 +956,7 @@ def heal_detected_channel(
     builder: HealingSwarmBuilder | None = None,
     signer: HealingLoopSigner | None = None,
     contagion: ContagionResult | None = None,
+    vault: HealingAuditVault | None = None,
 ) -> HealingLoopResult:
     """Closed automatic heal: diagnose, quarantine the steering channel, inoculate
     members and at-risk peers, then verify severance in the local model.
@@ -805,6 +967,7 @@ def heal_detected_channel(
     builder = builder or HealingSwarmBuilder()
     signer = signer or HealingLoopSigner()
     env = environment or LocalContainmentModel()
+    env.heal_in_progress = True
     extra = [channel] if channel else None
     env.seed_swarm(swarm, extra_channels=extra)
 
@@ -880,10 +1043,19 @@ def heal_detected_channel(
     quarantined = [ch for ch in checked if env.channel_is_quarantined(ch)]
     members_ok = all(ag in env.inoculated_agents for ag in swarm.agent_ids)
     peers_ok = all(p in env.at_risk_inoculated for p in peers)
-    severance = bool(checked) and len(quarantined) == len(checked) and members_ok and peers_ok
+    still_present = any(env.quarantined_channel_still_present(ch) for ch in checked)
+    execution_clean = not env.execution_grants
+    severance = (
+        bool(checked)
+        and len(quarantined) == len(checked)
+        and members_ok
+        and peers_ok
+        and not still_present
+        and execution_clean
+    )
     if not checked:
         # No external channel: severance is context/cadence restore plus inoculation.
-        severance = members_ok and peers_ok
+        severance = members_ok and peers_ok and execution_clean
 
     receipt_payload = {
         "op": "verify-severance",
@@ -909,12 +1081,18 @@ def heal_detected_channel(
         payload=receipt_payload,
     )
 
-    return HealingLoopResult(
+    env.heal_in_progress = False
+    result = HealingLoopResult(
         signed_prescription=signed,
         environment=env,
         verification=verification,
         diagnoses=diagnoses,
+        custody_provider=signer.provider_name,
+        custody_test_only=signer.test_only,
     )
+    audit = vault if vault is not None else HealingAuditVault()
+    audit.put_heal(result)
+    return result
 
 
 def run_automated_heal(
@@ -923,11 +1101,17 @@ def run_automated_heal(
     channel: str | None = None,
     at_risk_peers: Iterable[str] | None = None,
     environment: LocalContainmentModel | None = None,
+    vault: HealingAuditVault | None = None,
+    db_path: str | Path | None = None,
 ) -> HealingLoopResult:
     """Fully automatic heal run used by live response and tests."""
+    audit = vault
+    if audit is None and db_path is not None:
+        audit = HealingAuditVault(db_path)
     return heal_detected_channel(
         swarm,
         channel=channel,
         environment=environment,
         at_risk_peers=at_risk_peers,
+        vault=audit,
     )

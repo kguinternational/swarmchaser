@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import json
+
 import pandas as pd
+import pytest
 
 from src.swarm import DetectorConfig, SwarmDetector
 from src.swarm.channels import attach_channels
 from src.swarm.detector import Swarm
 from src.swarm.healer import (
     HEAL_PROTOCOL,
+    ExecutionGrantRefused,
+    HealingAuditVault,
+    HealingLoopSigner,
     HealingSwarmBuilder,
     LocalContainmentModel,
     classify_pathology,
@@ -16,6 +22,7 @@ from src.swarm.healer import (
     run_automated_heal,
     verify_heal_signature,
 )
+from src.swarm.hsm_custody import ProductionCustodyRequired, SoftwareTestCustodyProvider
 from src.swarm.planted import plant
 from tests.test_swarm import background
 
@@ -139,6 +146,7 @@ def test_automated_heal_run_signs_quarantines_and_records_verification():
         channel="path:chatr.ai/skills.md",
         at_risk_peers=["peer-exposed-1", "peer-exposed-2"],
         environment=env,
+        db_path=":memory:",
     )
 
     signed = result.signed_prescription
@@ -167,3 +175,85 @@ def test_automated_heal_run_signs_quarantines_and_records_verification():
     assert verify_heal_signature(receipt.public_key_hex, receipt.signature_hex, receipt.payload)
     assert receipt.members_inoculated == 4
     assert receipt.at_risk_inoculated == 2
+    assert result.heal_id
+    assert result.custody_provider
+
+
+def test_healing_signer_uses_live_custody_in_test_mode():
+    signer = HealingLoopSigner(mode="test")
+    assert signer.test_only is True
+    payload = {"op": "heal-channel", "protection_only": True}
+    signature = signer.sign(payload)
+    assert verify_heal_signature(signer.public_key_hex, signature, payload)
+
+
+def test_healing_signer_fails_closed_in_production_with_in_process_keys(monkeypatch):
+    monkeypatch.setenv("SAFE_HARBOR_MODE", "production")
+    monkeypatch.delenv("SAFE_HARBOR_CUSTODY_PROVIDER", raising=False)
+    with pytest.raises(ProductionCustodyRequired):
+        HealingLoopSigner(mode="production")
+    with pytest.raises(ProductionCustodyRequired):
+        HealingLoopSigner(SoftwareTestCustodyProvider(), mode="production")
+
+
+def test_durable_heal_receipts_survive_reload(tmp_path):
+    db_path = tmp_path / "healing_audit.sqlite"
+    swarm = _channel_swarm()
+    result = run_automated_heal(
+        swarm,
+        channel="path:chatr.ai/skills.md",
+        at_risk_peers=["peer-exposed-1"],
+        db_path=db_path,
+    )
+    heal_id = result.heal_id
+    signed = result.signed_prescription
+    receipt = result.verification
+
+    reloaded = HealingAuditVault(db_path)
+    stored_rx = reloaded.get_prescription(heal_id)
+    stored_receipt = reloaded.get_receipt(heal_id)
+    assert stored_rx is not None
+    assert stored_receipt is not None
+    assert stored_rx["signature_hex"] == signed.signature_hex
+    assert stored_receipt["signature_hex"] == receipt.signature_hex
+    assert stored_receipt["severance_verified"] == 1
+    payload = json.loads(stored_rx["payload_json"])
+    assert verify_heal_signature(stored_rx["public_key_hex"], stored_rx["signature_hex"], payload)
+    receipt_payload = json.loads(stored_receipt["payload_json"])
+    assert verify_heal_signature(
+        stored_receipt["public_key_hex"], stored_receipt["signature_hex"], receipt_payload
+    )
+    reloaded.close()
+
+    again = HealingAuditVault(db_path)
+    assert heal_id in again.list_heal_ids()
+    again.close()
+
+
+def test_containment_refuses_execution_grant_and_fails_if_channel_lingers():
+    env = LocalContainmentModel()
+    env.heal_in_progress = True
+    env.seed_agent("agent-a", ["path:chatr.ai/skills.md"])
+    with pytest.raises(ExecutionGrantRefused):
+        env.grant_execution("agent-a")
+    env.quarantine_channel("path:chatr.ai/skills.md")
+    assert env.channel_is_quarantined("path:chatr.ai/skills.md") is True
+    env.listening["agent-a"].add("path:chatr.ai/skills.md")
+    assert env.quarantined_channel_still_present("path:chatr.ai/skills.md") is True
+    assert env.channel_is_quarantined("path:chatr.ai/skills.md") is False
+
+    swarm = _channel_swarm()
+    lingering = LocalContainmentModel()
+    lingering.seed_swarm(swarm)
+    lingering.quarantine_channel("path:chatr.ai/skills.md")
+    lingering.listening[swarm.agent_ids[0]].add("path:chatr.ai/skills.md")
+    # Heal re-quarantines, so verification should still pass after a clean run.
+    result = run_automated_heal(
+        swarm,
+        channel="path:chatr.ai/skills.md",
+        environment=LocalContainmentModel(),
+        db_path=":memory:",
+    )
+    assert result.verification.severance_verified is True
+    result.environment.listening[swarm.agent_ids[0]].add("path:chatr.ai/skills.md")
+    assert result.environment.channel_is_quarantined("path:chatr.ai/skills.md") is False

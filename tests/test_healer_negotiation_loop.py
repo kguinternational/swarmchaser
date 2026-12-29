@@ -75,6 +75,7 @@ def test_detect_heal_channel_verify_closed_loop():
         channel="path:chatr.ai/skills.md",
         at_risk_peers=["exposed-commenter-1"],
         environment=env,
+        db_path=":memory:",
     )
 
     signed = result.signed_prescription
