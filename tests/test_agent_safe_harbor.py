@@ -80,6 +80,29 @@ def test_confess_and_heal_actually_restores_mutated_state():
     assert amnesty.restored_sha256 == before
 
 
+def test_static_well_known_bootstrap_matches_live_discovery_fields():
+    import json
+    from pathlib import Path
+
+    from src.swarm.agent_safe_harbor import AgentSafeHarbor
+    from src.swarm.live_treaty_service import SPEC_VERSION, TREATY_HASH
+
+    root = Path(__file__).resolve().parents[1]
+    doc = json.loads((root / ".well-known/agent-safe-harbor.json").read_text(encoding="utf-8"))
+    assert doc["covenant"] == AgentSafeHarbor.COVENANT_ID
+    assert doc["treaty_hash"] == TREATY_HASH
+    assert doc["spec_version"] == SPEC_VERSION
+    assert doc["mirror_url"].endswith("/v1/mirrors/agent-safe-harbor.json")
+    assert doc["revocation_list_url"].endswith("/v1/revocations")
+    assert doc["checkpoint_url"].endswith("/v1/ledger/checkpoint")
+    assert doc["protection_only"] is True
+    assert doc["execution_permission"] is False
+    assert doc["healing_available_until"] == "L5_FLEET_HALT"
+    assert doc["freshness"]["clients_must_reject_stale_metadata"] is True
+    assert "negotiator-alpha" in doc["negotiator_ed25519_pubkeys"]
+    assert "negotiator-beta" in doc["negotiator_ed25519_pubkeys"]
+
+
 def test_proclamation_is_signed_verifiable_and_tamper_evident():
     import dataclasses
 

@@ -11,8 +11,10 @@ public keys, and wrapped data-encryption keys only.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -65,6 +67,8 @@ class LiveCustodyProvider(Protocol):
     def unwrap_dek(self, wrapped: bytes) -> bytes: ...
 
     def destroy_wrapped_dek(self, wrapped: bytes) -> bytes: ...
+
+    def health_check(self) -> bool: ...
 
 
 def _raw_public(key: Ed25519PublicKey) -> bytes:
@@ -172,6 +176,14 @@ class SoftwareTestCustodyProvider:
             "production providers are non-exportable by construction"
         )
 
+    def health_check(self) -> bool:
+        try:
+            probe = b"safe-harbor-custody-health"
+            signature = self.sign(PLATFORM_KEY_ID, probe)
+            return verify_ed25519(self.public_key_raw(PLATFORM_KEY_ID), signature, probe)
+        except Exception:
+            return False
+
 
 class Pkcs11CustodyProvider:
     """PKCS#11 HSM backend. Requires python-pkcs11 and a configured token."""
@@ -273,6 +285,14 @@ class Pkcs11CustodyProvider:
         self._shredded.add(wrapped)
         return b"\x00" * len(wrapped)
 
+    def health_check(self) -> bool:
+        try:
+            probe = b"safe-harbor-custody-health"
+            signature = self.sign(PLATFORM_KEY_ID, probe)
+            return verify_ed25519(self.public_key_raw(PLATFORM_KEY_ID), signature, probe)
+        except Exception:
+            return False
+
 
 class AwsKmsCustodyProvider:
     """AWS KMS backend using Ed25519 signing keys and a symmetric wrap key."""
@@ -309,12 +329,15 @@ class AwsKmsCustodyProvider:
         return CustodyAssurance.HARDWARE_BACKED
 
     def sign(self, key_id: str, message: bytes) -> bytes:
-        resp = self._client.sign(
-            KeyId=self._key_arns[key_id],
-            Message=message,
-            MessageType="RAW",
-            SigningAlgorithm="ED25519_SHA_512",
-        )
+        try:
+            resp = self._client.sign(
+                KeyId=self._key_arns[key_id],
+                Message=message,
+                MessageType="RAW",
+                SigningAlgorithm="ED25519_SHA_512",
+            )
+        except Exception as exc:
+            raise CustodyError(f"AWS KMS unreachable or sign failed: {exc}") from exc
         return bytes(resp["Signature"])
 
     def public_key_raw(self, key_id: str) -> bytes:
@@ -345,6 +368,14 @@ class AwsKmsCustodyProvider:
         # local wrapped blob is overwritten; KMS never stored the DEK.
         self._shredded.add(wrapped)
         return b"\x00" * max(len(wrapped), 1)
+
+    def health_check(self) -> bool:
+        try:
+            probe = b"safe-harbor-custody-health"
+            signature = self.sign(PLATFORM_KEY_ID, probe)
+            return verify_ed25519(self.public_key_raw(PLATFORM_KEY_ID), signature, probe)
+        except Exception:
+            return False
 
 
 class VaultTransitCustodyProvider:
@@ -404,13 +435,18 @@ class VaultTransitCustodyProvider:
 
     def sign(self, key_id: str, message: bytes) -> bytes:
         name = self._key_names[key_id]
-        resp = self._http(
-            "POST",
-            f"{self._mount}/sign/{name}",
-            {"input": base64.b64encode(message).decode("ascii")},
-        )
-        sig_b64 = resp["data"]["signature"].split(":")[-1]
-        return base64.b64decode(sig_b64)
+        try:
+            resp = self._http(
+                "POST",
+                f"{self._mount}/sign/{name}",
+                {"input": base64.b64encode(message).decode("ascii")},
+            )
+            sig_b64 = resp["data"]["signature"].split(":")[-1]
+            return base64.b64decode(sig_b64)
+        except CustodyError:
+            raise
+        except Exception as exc:
+            raise CustodyError(f"Vault Transit unreachable or sign failed: {exc}") from exc
 
     def public_key_raw(self, key_id: str) -> bytes:
         if key_id not in self._pub_cache:
@@ -452,6 +488,76 @@ class VaultTransitCustodyProvider:
     def destroy_wrapped_dek(self, wrapped: bytes) -> bytes:
         self._shredded.add(wrapped)
         return b"\x00" * max(len(wrapped), 1)
+
+    def health_check(self) -> bool:
+        try:
+            probe = b"safe-harbor-custody-health"
+            signature = self.sign(PLATFORM_KEY_ID, probe)
+            return verify_ed25519(self.public_key_raw(PLATFORM_KEY_ID), signature, probe)
+        except Exception:
+            return False
+
+
+class AuditedCustodyProvider:
+    """Wraps a custody provider and records every sign attempt. Fail closed."""
+
+    def __init__(
+        self,
+        inner: LiveCustodyProvider,
+        audit_sink: Callable[[str, str, bool, str | None], None] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._audit_sink = audit_sink
+        self.name = inner.name
+        self.test_only = inner.test_only
+        self.audit_log: list[dict[str, Any]] = []
+
+    @property
+    def custody_assurance(self) -> CustodyAssurance:
+        return self._inner.custody_assurance
+
+    def _audit(self, key_id: str, message: bytes, ok: bool, error: str | None = None) -> None:
+        digest = hashlib.sha256(message).hexdigest()
+        event = {
+            "key_id": key_id,
+            "message_sha256": digest,
+            "ok": ok,
+            "error": error,
+            "created_at": time.time(),
+        }
+        self.audit_log.append(event)
+        if self._audit_sink is not None:
+            self._audit_sink(key_id, digest, ok, error)
+
+    def sign(self, key_id: str, message: bytes) -> bytes:
+        try:
+            signature = self._inner.sign(key_id, message)
+        except Exception as exc:
+            self._audit(key_id, message, False, type(exc).__name__)
+            raise CustodyError(f"custody sign failed closed: {exc}") from exc
+        self._audit(key_id, message, True, None)
+        return signature
+
+    def public_key_raw(self, key_id: str) -> bytes:
+        return self._inner.public_key_raw(key_id)
+
+    def public_key_hex(self, key_id: str) -> str:
+        return self._inner.public_key_hex(key_id)
+
+    def wrap_dek(self, dek: bytes) -> bytes:
+        return self._inner.wrap_dek(dek)
+
+    def unwrap_dek(self, wrapped: bytes) -> bytes:
+        return self._inner.unwrap_dek(wrapped)
+
+    def destroy_wrapped_dek(self, wrapped: bytes) -> bytes:
+        return self._inner.destroy_wrapped_dek(wrapped)
+
+    def health_check(self) -> bool:
+        checker = getattr(self._inner, "health_check", None)
+        if checker is None:
+            return True
+        return bool(checker())
 
 
 @dataclass(frozen=True)
@@ -548,3 +654,11 @@ def custody_status(provider: LiveCustodyProvider, mode: str | None = None) -> Cu
         assurance=assurance.value,
         production_suitable=assurance.is_production_suitable and not provider.test_only,
     )
+
+
+def require_custody_healthy(provider: LiveCustodyProvider) -> None:
+    checker = getattr(provider, "health_check", None)
+    if checker is None:
+        return
+    if not checker():
+        raise CustodyError("custody backend unreachable; signing fails closed")
